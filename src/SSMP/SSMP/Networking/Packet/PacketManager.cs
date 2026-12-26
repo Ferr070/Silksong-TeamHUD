@@ -1,0 +1,562 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using SSMP.Logging;
+using SSMP.Networking.Packet.Connection;
+using SSMP.Networking.Packet.Data;
+using SSMP.Networking.Packet.Update;
+
+namespace SSMP.Networking.Packet;
+
+/// <summary>
+/// Delegate for client packet handlers.
+/// </summary>
+internal delegate void ClientPacketHandler(IPacketData packet);
+
+/// <summary>
+/// Generic client packet handler delegate that has a IPacketData implementation as parameter.
+/// </summary>
+/// <typeparam name="TPacketData">The type of the packet data that is passed as parameter.</typeparam>
+public delegate void GenericClientPacketHandler<in TPacketData>(TPacketData packet) where TPacketData : IPacketData;
+
+/// <summary>
+/// Packet handler that only has the client ID as parameter and does not use the packet data.
+/// </summary>
+internal delegate void EmptyServerPacketHandler(ushort id);
+
+/// <summary>
+/// Packet handler for the server that has the client ID and packet data as parameters.
+/// </summary>
+internal delegate void ServerPacketHandler(ushort id, IPacketData packet);
+
+/// <summary>
+/// Generic server packet handler delegate that has a IPacketData implementation and client ID as parameter.
+/// </summary>
+/// <typeparam name="TPacketData">The type of the packet data that is passed as parameter.</typeparam>
+public delegate void GenericServerPacketHandler<in TPacketData>(ushort id, TPacketData packet)
+    where TPacketData : IPacketData;
+
+/// <summary>
+/// Manages packets that are received by the given NetClient.
+/// </summary>
+internal class PacketManager {
+    #region Standard Packet Registries
+
+    /// <summary>
+    /// Calls a client's handler with the data that arrived, made once (see PacketHandlerRegistry.Execute).
+    /// </summary>
+    private static readonly Action<ClientPacketHandler, ushort, IPacketData> InvokeClientHandler =
+        (handler, _, data) => handler(data);
+
+    /// <summary>
+    /// Calls a server's handler with the ID of the client that sent the data and the data, made once.
+    /// </summary>
+    private static readonly Action<ServerPacketHandler, ushort, IPacketData> InvokeServerHandler =
+        (handler, clientId, data) => handler(clientId, data);
+
+    private readonly PacketHandlerRegistry<ClientUpdatePacketId, ClientPacketHandler> _clientUpdateRegistry = new(
+        "client update", ClientPacketHandlerRegistryDispatcher.Instance
+    );
+
+    private readonly PacketHandlerRegistry<ClientConnectionPacketId, ClientPacketHandler> _clientConnectionRegistry =
+        new(
+            "client connection", ClientPacketHandlerRegistryDispatcher.Instance
+        );
+
+    private readonly PacketHandlerRegistry<ServerUpdatePacketId, ServerPacketHandler> _serverUpdateRegistry = new(
+        "server update", ServerPacketHandlerRegistryDispatcher.Instance
+    );
+
+    private readonly PacketHandlerRegistry<ServerConnectionPacketId, ServerPacketHandler> _serverConnectionRegistry =
+        new(
+            "server connection", ServerPacketHandlerRegistryDispatcher.Instance
+        );
+
+    #endregion
+
+    #region Addon Packet Registries (Nested Dictionaries)
+
+    // Addon packet handlers are organized as a two-level structure:
+    //  - The outer Dictionary is keyed by addonId (byte).
+    //  - For each addonId, a PacketHandlerRegistry<byte, ...> is used as the inner registry,
+    //    keyed by the addon-specific packetId (byte).
+    // This preserves the (addonId, packetId) addressing model while reusing PacketHandlerRegistry
+    // for handler management within each addon.
+
+    private readonly Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>> _clientAddonUpdateRegistries =
+        new();
+
+    private readonly Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>>
+        _clientAddonConnectionRegistries = new();
+
+    private readonly Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>> _serverAddonUpdateRegistries =
+        new();
+
+    private readonly Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>>
+        _serverAddonConnectionRegistries = new();
+
+    #endregion
+
+
+    #region Packet Unpacking Helper
+
+    /// <summary>
+    /// Unpacks a dictionary of packet data and executes the given action for each.
+    /// </summary>
+    /// <param name="packetDataDict">The dictionary of packet data.</param>
+    /// <param name="handlerAction">The action to execute for each packet data.</param>
+    /// <typeparam name="TPacketId">The enum type of the packet ID.</typeparam>
+    private static void UnpackPacketDataDict<TPacketId>(
+        Dictionary<TPacketId, IPacketData> packetDataDict,
+        Action<TPacketId, IPacketData> handlerAction
+    ) where TPacketId : notnull {
+        foreach (var packetDataPair in packetDataDict) {
+            var packetId = packetDataPair.Key;
+            var packetData = packetDataPair.Value;
+
+            // Check if this is a collection and if so, execute the handler for each instance in it
+            if (packetData is RawPacketDataCollection rawPacketDataCollection) {
+                foreach (var dataInstance in rawPacketDataCollection.DataInstances) {
+                    handlerAction(packetId, dataInstance);
+                }
+            } else {
+                handlerAction(packetId, packetData);
+            }
+        }
+    }
+
+    #endregion
+
+    #region Client-related update packet handling
+
+    public void HandleClientUpdatePacket(ClientUpdatePacket packet) {
+        // The data of the packet in the order of the IDs of their kinds, but for what happens in the worlds of the
+        // players' games, which goes in the order that each game made it (see InMadeOrder)
+        var items = new List<(ClientUpdatePacketId Id, IPacketData Data)>();
+        UnpackPacketDataDict(packet.GetPacketData(), (id, data) => items.Add((id, data)));
+        InMadeOrder(items, made => made.PlayerId);
+        foreach (var (id, data) in items) {
+            // Which packet it came in, handed to whoever applies it. Positions are what this is for: an older one
+            // arriving after a newer one is visible on the screen, as the other player snapping backwards over ground
+            // they had already covered.
+            if (data is PlayerUpdate playerUpdate) {
+                playerUpdate.ReceivedSequence = packet.Sequence;
+            }
+
+            _clientUpdateRegistry.Execute(id, 0, data, InvokeClientHandler);
+        }
+
+        foreach (var pair in packet.GetAddonPacketData()) {
+            HandleClientAddonPacket(
+                pair.Key, pair.Value.PacketData, _clientAddonUpdateRegistries, "client addon update"
+            );
+        }
+    }
+
+    /// <summary>
+    /// Puts what happens in the worlds of the players' games among the data of a packet in the order that each game
+    /// made it, whatever its kind (see <see cref="IMadeInOrder"/>), in the places that what that game made takes among
+    /// the data of the packet. A packet carries each kind in a list of its own, and the lists were taken one after the
+    /// other by the IDs of their kinds: the death of a creature, which the blow that ended it told, was taken before
+    /// the hits that the same player had made a moment before, which then struck a creature that was out already, and
+    /// its bar went from 51 to nothing in the other game (8 deaths in the user's log of 12-05; USER 12-06 "死亡消息咋还
+    /// 比其他先到", then "都按你推荐的改"); the start of an arena's next wave was taken before the death of the last
+    /// creature of the wave before, which came in the same packet, so that the other game started the wave as that
+    /// creature still lived there, and once more as it died there a moment later, which counted the creatures of the
+    /// wave twice (both logs of 12-12, 20:41:33.312; USER 12-15 "那为啥上次没有改成波次按发出顺序读", "改吧"). What
+    /// different games made has no order between them, and keeps the places of its kinds. The server passes it on in
+    /// that order too (see HandleServerUpdatePacket).
+    /// </summary>
+    /// <param name="items">The data of the packet, in the order of the IDs of their kinds.</param>
+    /// <param name="senderOf">The player whose game made what happens.</param>
+    private static void InMadeOrder<TPacketId>(
+        List<(TPacketId Id, IPacketData Data)> items,
+        Func<IMadeInOrder, ushort> senderOf
+    ) {
+        Dictionary<ushort, List<int>>? bySender = null;
+        for (var i = 0; i < items.Count; i++) {
+            if (items[i].Data is not IMadeInOrder made) {
+                continue;
+            }
+
+            bySender ??= new Dictionary<ushort, List<int>>();
+            var sender = senderOf(made);
+            if (!bySender.TryGetValue(sender, out var places)) {
+                places = [];
+                bySender[sender] = places;
+            }
+
+            places.Add(i);
+        }
+
+        if (bySender == null) {
+            return;
+        }
+
+        foreach (var places in bySender.Values) {
+            var ordered = places.Select(i => items[i]).OrderBy(item => ((IMadeInOrder) item.Data).Order).ToList();
+            for (var i = 0; i < places.Count; i++) {
+                items[places[i]] = ordered[i];
+            }
+        }
+    }
+
+    private void RegisterClientUpdatePacketHandler(ClientUpdatePacketId packetId, ClientPacketHandler handler) =>
+        _clientUpdateRegistry.Register(packetId, handler);
+
+    public void RegisterClientUpdatePacketHandler(ClientUpdatePacketId packetId, Action handler) =>
+        RegisterClientUpdatePacketHandler(packetId, _ => handler());
+
+    public void RegisterClientUpdatePacketHandler<T>(
+        ClientUpdatePacketId packetId,
+        GenericClientPacketHandler<T> handler
+    )
+        where T : IPacketData => RegisterClientUpdatePacketHandler(packetId, iPacket => handler((T) iPacket));
+
+    public void DeregisterClientUpdatePacketHandler(ClientUpdatePacketId packetId) =>
+        _clientUpdateRegistry.Deregister(packetId);
+
+    #endregion
+
+    #region Client-related connection packet handling
+
+    public void HandleClientConnectionPacket(ClientConnectionPacket packet) {
+        UnpackPacketDataDict(
+            packet.GetPacketData(), (id, data) =>
+                _clientConnectionRegistry.Execute(id, handler => handler(data))
+        );
+
+        foreach (var pair in packet.GetAddonPacketData()) {
+            HandleClientAddonPacket(
+                pair.Key, pair.Value.PacketData, _clientAddonConnectionRegistries, "client addon connection"
+            );
+        }
+    }
+
+    private void RegisterClientConnectionPacketHandler(
+        ClientConnectionPacketId packetId,
+        ClientPacketHandler handler
+    ) =>
+        _clientConnectionRegistry.Register(packetId, handler);
+
+    public void RegisterClientConnectionPacketHandler(ClientConnectionPacketId packetId, Action handler) =>
+        RegisterClientConnectionPacketHandler(packetId, _ => handler());
+
+    public void RegisterClientConnectionPacketHandler<T>(
+        ClientConnectionPacketId packetId,
+        GenericClientPacketHandler<T> handler
+    )
+        where T : IPacketData => RegisterClientConnectionPacketHandler(packetId, iPacket => handler((T) iPacket));
+
+    public void DeregisterClientConnectionPacketHandler(ClientConnectionPacketId packetId) =>
+        _clientConnectionRegistry.Deregister(packetId);
+
+    #endregion
+
+    #region Server-related update packet handling
+
+    public void HandleServerUpdatePacket(ushort id, ServerUpdatePacket packet) {
+        // What happens in the world of a player's game goes on to the players it is for in the order that the player's
+        // game made it, whatever its kind (see InMadeOrder). Each takes the place of a packet to a player on its own,
+        // and the packet can go out between two of them: passed on by the IDs of their kinds, the death of a creature
+        // went out in a packet before the hits made before it, and was taken first (review of 7edf9cf)
+        var items = new List<(ServerUpdatePacketId Id, IPacketData Data)>();
+        UnpackPacketDataDict(packet.GetPacketData(), (packetId, data) => items.Add((packetId, data)));
+        InMadeOrder(items, _ => id);
+        foreach (var (packetId, data) in items) {
+            _serverUpdateRegistry.Execute(packetId, id, data, InvokeServerHandler);
+        }
+
+        foreach (var pair in packet.GetAddonPacketData()) {
+            HandleServerAddonPacket(
+                id, pair.Key, pair.Value.PacketData, _serverAddonUpdateRegistries, "server addon update"
+            );
+        }
+    }
+
+    private void RegisterServerUpdatePacketHandler(ServerUpdatePacketId packetId, ServerPacketHandler handler) =>
+        _serverUpdateRegistry.Register(packetId, handler);
+
+    public void RegisterServerUpdatePacketHandler(ServerUpdatePacketId packetId, EmptyServerPacketHandler handler) =>
+        RegisterServerUpdatePacketHandler(packetId, (id, _) => handler(id));
+
+    public void RegisterServerUpdatePacketHandler<T>(
+        ServerUpdatePacketId packetId,
+        GenericServerPacketHandler<T> handler
+    )
+        where T : IPacketData => RegisterServerUpdatePacketHandler(packetId, (id, iPacket) => handler(id, (T) iPacket));
+
+    public void DeregisterServerUpdatePacketHandler(ServerUpdatePacketId packetId) =>
+        _serverUpdateRegistry.Deregister(packetId);
+
+    #endregion
+
+    #region Server-related connection packet handling
+
+    public void HandleServerConnectionPacket(ushort id, ServerConnectionPacket packet) {
+        UnpackPacketDataDict(
+            packet.GetPacketData(), (packetId, data) =>
+                _serverConnectionRegistry.Execute(packetId, handler => handler(id, data))
+        );
+
+        foreach (var pair in packet.GetAddonPacketData()) {
+            HandleServerAddonPacket(
+                id, pair.Key, pair.Value.PacketData, _serverAddonConnectionRegistries, "server addon connection"
+            );
+        }
+    }
+
+    private void RegisterServerConnectionPacketHandler(
+        ServerConnectionPacketId packetId,
+        ServerPacketHandler handler
+    ) =>
+        _serverConnectionRegistry.Register(packetId, handler);
+
+    public void RegisterServerConnectionPacketHandler(
+        ServerConnectionPacketId packetId,
+        EmptyServerPacketHandler handler
+    ) =>
+        RegisterServerConnectionPacketHandler(packetId, (id, _) => handler(id));
+
+    public void RegisterServerConnectionPacketHandler<T>(
+        ServerConnectionPacketId packetId,
+        GenericServerPacketHandler<T> handler
+    )
+        where T : IPacketData =>
+        RegisterServerConnectionPacketHandler(packetId, (id, iPacket) => handler(id, (T) iPacket));
+
+    public void DeregisterServerConnectionPacketHandler(ServerConnectionPacketId packetId) =>
+        _serverConnectionRegistry.Deregister(packetId);
+
+    #endregion
+
+    #region Client Addon Helpers
+
+    private static void HandleClientAddonPacket(
+        byte addonId,
+        Dictionary<byte, IPacketData> packetDataDict,
+        Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>> registryDict,
+        string registryName
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            Logger.Warn($"There is no {registryName} handler registry for addon ID {addonId}");
+            return;
+        }
+
+        UnpackPacketDataDict(
+            packetDataDict, (packetId, data) =>
+                registry.Execute(packetId, handler => handler(data))
+        );
+    }
+
+    private static void HandleClientAddonPacketSingle(
+        byte addonId,
+        byte packetId,
+        IPacketData packetData,
+        Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>> registryDict,
+        string registryName
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            Logger.Warn($"There is no {registryName} handler registry for addon ID {addonId}");
+            return;
+        }
+
+        registry.Execute(packetId, handler => handler(packetData));
+    }
+
+    private static void RegisterClientAddonHandler(
+        byte addonId,
+        byte packetId,
+        ClientPacketHandler handler,
+        Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>> registryDict,
+        string nameType
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            registry = new PacketHandlerRegistry<byte, ClientPacketHandler>(
+                $"client addon {nameType} (Addon {addonId})", ClientPacketHandlerRegistryDispatcher.Instance
+            );
+            registryDict[addonId] = registry;
+        }
+
+        registry.Register(packetId, handler);
+    }
+
+    private static void DeregisterClientAddonHandler(
+        byte addonId,
+        byte packetId,
+        Dictionary<byte, PacketHandlerRegistry<byte, ClientPacketHandler>> registryDict
+    ) {
+        if (registryDict.TryGetValue(addonId, out var registry)) {
+            if (!registry.Deregister(packetId)) {
+                throw new InvalidOperationException("Could not remove nonexistent addon packet handler");
+            }
+        } else {
+            throw new InvalidOperationException(
+                "Could not remove nonexistent addon packet handler (Registry not found)"
+            );
+        }
+    }
+
+    #endregion
+
+    #region Server Addon Helpers
+
+    private static void HandleServerAddonPacket(
+        ushort clientId,
+        byte addonId,
+        Dictionary<byte, IPacketData> packetDataDict,
+        Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>> registryDict,
+        string registryName
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            Logger.Warn($"There is no {registryName} handler registry for addon ID {addonId}");
+            return;
+        }
+
+        UnpackPacketDataDict(
+            packetDataDict, (packetId, data) =>
+                registry.Execute(packetId, handler => handler(clientId, data))
+        );
+    }
+
+    private static void HandleServerAddonPacketSingle(
+        ushort clientId,
+        byte addonId,
+        byte packetId,
+        IPacketData packetData,
+        Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>> registryDict,
+        string registryName
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            Logger.Warn($"There is no {registryName} handler registry for addon ID {addonId}");
+            return;
+        }
+
+        registry.Execute(packetId, handler => handler(clientId, packetData));
+    }
+
+    private static void RegisterServerAddonHandler(
+        byte addonId,
+        byte packetId,
+        ServerPacketHandler handler,
+        Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>> registryDict,
+        string nameType
+    ) {
+        if (!registryDict.TryGetValue(addonId, out var registry)) {
+            registry = new PacketHandlerRegistry<byte, ServerPacketHandler>(
+                $"server addon {nameType} (Addon {addonId})", ServerPacketHandlerRegistryDispatcher.Instance
+            );
+            registryDict[addonId] = registry;
+        }
+
+        registry.Register(packetId, handler);
+    }
+
+    private static void DeregisterServerAddonHandler(
+        byte addonId,
+        byte packetId,
+        Dictionary<byte, PacketHandlerRegistry<byte, ServerPacketHandler>> registryDict
+    ) {
+        if (registryDict.TryGetValue(addonId, out var registry)) {
+            if (!registry.Deregister(packetId)) {
+                throw new InvalidOperationException("Could not remove nonexistent addon packet handler");
+            }
+        } else {
+            throw new InvalidOperationException(
+                "Could not remove nonexistent addon packet handler (Registry not found)"
+            );
+        }
+    }
+
+    #endregion
+
+    #region Client Addon Public Methods
+
+    public void RegisterClientAddonUpdatePacketHandler(byte addonId, byte packetId, ClientPacketHandler handler) =>
+        RegisterClientAddonHandler(addonId, packetId, handler, _clientAddonUpdateRegistries, "update");
+
+    public void DeregisterClientAddonUpdatePacketHandler(byte addonId, byte packetId) =>
+        DeregisterClientAddonHandler(addonId, packetId, _clientAddonUpdateRegistries);
+
+    public void ClearClientAddonUpdatePacketHandlers() => _clientAddonUpdateRegistries.Clear();
+
+    public void HandleClientAddonPacketSingle(byte addonId, byte packetId, IPacketData packetData) =>
+        HandleClientAddonPacketSingle(
+            addonId, packetId, packetData, _clientAddonUpdateRegistries, "client addon update"
+        );
+
+    public void RegisterClientAddonConnectionPacketHandler(byte addonId, byte packetId, ClientPacketHandler handler) =>
+        RegisterClientAddonHandler(addonId, packetId, handler, _clientAddonConnectionRegistries, "connection");
+
+    public void DeregisterClientAddonConnectionPacketHandler(byte addonId, byte packetId) =>
+        DeregisterClientAddonHandler(addonId, packetId, _clientAddonConnectionRegistries);
+
+    public void ClearClientAddonConnectionPacketHandlers() => _clientAddonConnectionRegistries.Clear();
+
+    #endregion
+
+    #region Server Addon Public Methods
+
+    public void RegisterServerAddonUpdatePacketHandler(byte addonId, byte packetId, ServerPacketHandler handler) =>
+        RegisterServerAddonHandler(addonId, packetId, handler, _serverAddonUpdateRegistries, "update");
+
+    public void DeregisterServerAddonUpdatePacketHandler(byte addonId, byte packetId) =>
+        DeregisterServerAddonHandler(addonId, packetId, _serverAddonUpdateRegistries);
+
+    public void HandleServerAddonPacketSingle(ushort clientId, byte addonId, byte packetId, IPacketData packetData) =>
+        HandleServerAddonPacketSingle(
+            clientId, addonId, packetId, packetData, _serverAddonUpdateRegistries, "server addon update"
+        );
+
+    public void RegisterServerAddonConnectionPacketHandler(byte addonId, byte packetId, ServerPacketHandler handler) =>
+        RegisterServerAddonHandler(addonId, packetId, handler, _serverAddonConnectionRegistries, "connection");
+
+    public void DeregisterServerAddonConnectionPacketHandler(byte addonId, byte packetId) =>
+        DeregisterServerAddonHandler(addonId, packetId, _serverAddonConnectionRegistries);
+
+    #endregion
+
+    /// <summary>
+    /// The packets that a message which arrived over a connection carries: one or more whole ones, or, with the last
+    /// piece of one that goes in pieces (see <see cref="PacketPieces"/>), that one, and none with any other piece.
+    /// </summary>
+    /// <param name="data">The message.</param>
+    /// <param name="length">How long it is.</param>
+    /// <param name="pieces">The packets of the connection that wait for the rest of their pieces.</param>
+    /// <returns>The packets.</returns>
+    public static List<Packet> HandleReceivedData(byte[] data, int length, PacketPieces pieces) {
+        var packets = new List<Packet>();
+        if (!PacketPieces.IsPiece(data, length)) {
+            AddPackets(data, length, packets);
+        } else if (pieces.Take(data, length) is { } whole) {
+            AddPackets(whole, whole.Length, packets);
+        }
+
+        return packets;
+    }
+
+    /// <summary>
+    /// Takes the whole packets that some bytes hold one after the other apart, each of which says how long it is first.
+    /// </summary>
+    private static void AddPackets(byte[] data, int length, List<Packet> packets) {
+        var readPosition = 0;
+        while (readPosition < length) {
+            // How long the packet is, in little-endian order whatever the order of this machine
+            var packetLength = length - readPosition < 2 ? 0 : data[readPosition] | data[readPosition + 1] << 8;
+            if (packetLength == 0 || length - readPosition < 2 + packetLength) {
+                Logger.Warn(
+                    $"The {length - readPosition} bytes from {readPosition} on of a message of {length} are no packet " +
+                    $"that is whole (of {packetLength} bytes, as they say), so they are dropped"
+                );
+                return;
+            }
+
+            // Copied, so that the packet has bytes of its own that nothing else writes into
+            var packetData = new byte[packetLength];
+            Array.Copy(data, readPosition + 2, packetData, 0, packetLength);
+            packets.Add(new Packet(packetData, 0, packetLength));
+
+            readPosition += 2 + packetLength;
+        }
+    }
+}

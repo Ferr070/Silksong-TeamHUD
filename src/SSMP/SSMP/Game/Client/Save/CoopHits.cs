@@ -1,0 +1,3901 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using GlobalEnums;
+using HutongGames.PlayMaker;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+using SSMP.Animation.Effects;
+using SSMP.Animation.Effects.Tools;
+using SSMP.Hooks;
+using SSMP.Networking.Client;
+using SSMP.Networking.Packet.Data;
+using SSMP.Networking.Packet.Update;
+using SSMP.Util;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using SSMP.Game.Client.Entity;
+using Logger = SSMP.Logging.Logger;
+using Object = UnityEngine.Object;
+
+namespace SSMP.Game.Client.Save;
+
+// SSMP.Fsm hides the Fsm type of PlayMaker in this namespace
+using Fsm = HutongGames.PlayMaker.Fsm;
+using SendTrigger2DEvent = HutongGames.PlayMaker.Actions.SendTrigger2DEvent;
+using SendTrigger2DEventByName = HutongGames.PlayMaker.Actions.SendTrigger2DEventByName;
+using Trigger2dEventLayer = HutongGames.PlayMaker.Actions.Trigger2dEventLayer;
+using Trigger2dEventLayerIfBool = HutongGames.PlayMaker.Actions.Trigger2dEventLayerIfBool;
+using Trigger2dEventLayerNoTriggers = HutongGames.PlayMaker.Actions.Trigger2dEventLayerNoTriggers;
+using Trigger2dEventToParent = HutongGames.PlayMaker.Actions.Trigger2dEventToParent;
+using PlaceInOrder = ClientUpdateManager.PlaceInOrder;
+
+/// <summary>
+/// Replays hits between the players of a two-player save. When the local player hits an object of the room, such as a
+/// wall that breaks, a lever or a rock that explodes, the game of the partner replays the hit on its own of that
+/// object, so that both worlds change in the same way. Many objects notice an attack by its touch rather than by its
+/// hit, and a touch that such an object answered is replayed the same way. The copies of the partner's attacks in the
+/// local game only show the attacks and leave those objects alone, so that nothing is hit twice and nothing is missed.
+/// A replayed hit gives the local player nothing: no knockback, no bounce, no silk and no hit pause. What the object
+/// drops is dropped in both games, so each player gets their own.
+/// A creature that every game runs by itself takes the hits of the partner the same way (see OwnCreatures).
+/// </summary>
+internal partial class CoopHits {
+    /// <summary>
+    /// Binding flags for the instance methods that are hooked.
+    /// </summary>
+    private const BindingFlags InstanceFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+    /// <summary>
+    /// The state of the hero's silk skills in which the hero's parry clashes with an attack, and the game stands still.
+    /// </summary>
+    private const string ParryClashState = "Parry Clash";
+
+    /// <summary>
+    /// The kinds of objects of the room that are there for the player who hits them: they fling that player off them,
+    /// heal or pay them, or ring or spark against their weapon, where their own game has them. A hit on one is not
+    /// sent, and the copy of the partner's attack leaves the one here alone, so each player has their own, and nothing
+    /// of the partner's strikes on theirs shows here: how a strike on a pod or a balloon looked was shown in the other
+    /// game from 0.4.96 to 0.4.137, a pod or a flower that bounced there while the one here stayed as it was (USER
+    /// 10-30, "直接去掉样子同步，在任何地方都不要留样子同步但是各用各的了"). The bells of a music box are shared all the
+    /// same (see CoopSave.PodSequences). Every other object of the room takes the partner's hits as replays of them
+    /// (see <see cref="IsRoomObject"/>). The pods and the balloons, with the things of <see cref="PersonalPlaces"/>, are
+    /// what was made each player's own so that playing together is not too hard, which a switch may share again later
+    /// (USER 10-30, "我计划后面加个按键可以一键打开这些为了不要太难而改成各用各的物品的同步").
+    /// </summary>
+    private static readonly Type[] PersonalTypes = [
+        typeof(BounceBalloon),
+        typeof(BouncePod),
+        typeof(CurrencyObjectBase),
+        typeof(HealthFlyer),
+        typeof(LifebloodPustule),
+        typeof(ScuttlerControl),
+        typeof(SpikeSlashReaction),
+        typeof(TinkEffect)
+    ];
+
+    /// <summary>
+    /// The kinds of objects whose hits were replayed before those of every other object of the room were. They were
+    /// replayed also when the room spawned them as it loaded, which rooms do with some of them, and the other game
+    /// finds a spawned one by its place and name like any other. So these count as objects of the room when spawned
+    /// too (see <see cref="IsRoomObject"/>).
+    /// </summary>
+    private static readonly Type[] ReplayedWhenSpawnedTypes = [
+        typeof(ActivatorPlatform),
+        typeof(Breakable),
+        typeof(BreakableHolder),
+        typeof(BreakablePole),
+        typeof(BreakablePoleSimple),
+        typeof(ChainAttackForce),
+        typeof(Grass),
+        typeof(HealthCocoon),
+        typeof(HitResponse),
+        typeof(HitRigidbody2D),
+        typeof(Lever),
+        typeof(Lever_tk2d),
+        typeof(RosaryCache),
+        typeof(SuspendedPlatformCut)
+    ];
+
+    /// <summary>
+    /// The types of objects that only take a hit while something is inside a range of theirs, such as the player. The
+    /// hit of the partner passed that check in their game, so a replayed hit skips it.
+    /// </summary>
+    private static readonly Type[] RangeCheckedTypes = [
+        typeof(Breakable),
+        typeof(Lever),
+        typeof(Lever_tk2d),
+        typeof(SuspendedPlatformCut)
+    ];
+
+    /// <summary>
+    /// The types of objects that take no other hit for a moment after one, with the field that their hit method reads to
+    /// tell: when the last hit came, or when that moment ends. A replayed hit counted in the partner's game, so it goes
+    /// past that moment here (see <see cref="LetReplaysPastHitPause"/>).
+    /// </summary>
+    private static readonly (Type Type, string Field)[] HitPauseFields = [
+        (typeof(HitResponse), "lastHitTime"),
+        (typeof(Breakable), "hitCooldownEndTime")
+    ];
+
+    /// <summary>
+    /// The components through which the state machines of an object hear of something touching it: coming into it,
+    /// staying in it or leaving it. Unity tells each of them, and each passes it on to the state machines of its object
+    /// and to the actions elsewhere that listen to it. Many objects of the room notice an attack this way rather than
+    /// by its hit, and then only where the attack touched them. The scripts of the projectiles that burst as a player's
+    /// hit box goes into them hear of it the same way (see <see cref="FliesOn"/>).
+    /// </summary>
+    private static readonly Type[] TouchReceiverTypes = [
+        typeof(PlayMakerTriggerEnter2D),
+        typeof(PlayMakerTriggerStay2D),
+        typeof(PlayMakerTriggerExit2D),
+        typeof(CustomPlayMakerTriggerStay2D),
+        typeof(PlayMakerUnity2DProxy),
+        typeof(EnemyBullet),
+        typeof(FireballProjectile)
+    ];
+
+    /// <summary>
+    /// What Unity calls on <see cref="PlayMakerUnity2DProxy"/> for something coming into its object, staying in it and
+    /// leaving it. The proxy passes each on to the actions of the object that listen for touches by layer or tag, so a
+    /// touch sent through it says which of the three it was, after the name of the proxy and a dot.
+    /// </summary>
+    private const string ProxyEnter = "OnTriggerEnter2D";
+
+    private const string ProxyStay = "OnTriggerStay2D";
+
+    private const string ProxyExit = "OnTriggerExit2D";
+
+    /// <summary>
+    /// Whether objects of a type are there for the player who hits them, for the types that were looked up.
+    /// </summary>
+    private static readonly Dictionary<Type, bool> IsPersonalByType = new();
+
+    /// <summary>
+    /// The state machine that a tink tells of being struck, if it tells one (see <see cref="HitRoomTink"/>).
+    /// </summary>
+    private static readonly FieldInfo? TinkFsmField = typeof(TinkEffect).GetField("fsm", InstanceFlags);
+
+    /// <summary>
+    /// Whether objects of a type count as objects of the room when spawned, for the types that were looked up.
+    /// </summary>
+    private static readonly Dictionary<Type, bool> IsReplayedWhenSpawnedByType = new();
+
+    /// <summary>
+    /// While a hit or touch of the partner is replayed, what each range of the object had inside it in the partner's
+    /// game when they struck.
+    /// </summary>
+    private static readonly Dictionary<TrackTriggerObjects, RangeState> ReplayedRanges = new();
+
+    /// <summary>
+    /// How many hits and touches <see cref="Traffic"/> keeps.
+    /// </summary>
+    private const int TrafficCapacity = 400;
+
+    /// <summary>
+    /// The hits and touches on objects of the room that went between the games lately, oldest first, with when, the
+    /// scene and path of the object and what happened. <see cref="CoopStateCheck"/> shows them with a difference of the
+    /// object that they were for.
+    /// </summary>
+    private static readonly Queue<(float Time, string Scene, string Path, string Text)> Traffic = new();
+
+    /// <summary>
+    /// The net client for sending hits.
+    /// </summary>
+    private readonly NetClient _netClient;
+
+    /// <summary>
+    /// The data of the other players, by ID.
+    /// </summary>
+    private readonly Dictionary<ushort, ClientPlayerData> _playerData;
+
+    /// <summary>
+    /// The game patcher, which keeps replayed hits from knocking back the local player.
+    /// </summary>
+    private readonly GamePatcher _gamePatcher;
+
+    /// <summary>
+    /// The entity manager, which knows whether this game runs the room.
+    /// </summary>
+    private readonly EntityManager _entityManager;
+
+    /// <summary>
+    /// Gets the IDs of the members that the two-player save was checked with, none outside a checked save.
+    /// </summary>
+    private readonly Func<IReadOnlyCollection<ushort>> _getMembers;
+
+    /// <summary>
+    /// The hooks that are registered while connected to a server.
+    /// </summary>
+    private readonly HookSet _hooks = new();
+
+    /// <summary>
+    /// The object that replayed hits come from, which is moved to where the attack of the partner was.
+    /// </summary>
+    private GameObject? _hitSource;
+
+    /// <summary>
+    /// The object that replayed hits come from when the attack of the partner moved with a body, like a thrown tool.
+    /// </summary>
+    private Rigidbody2D? _movingHitSource;
+
+    /// <summary>
+    /// The object that replayed touches come from, which takes the name, place and kind of the partner's attack.
+    /// </summary>
+    private Collider2D? _touchSource;
+
+    /// <summary>
+    /// Whether the game is working out a clash of the needle of this game's player with an attack of a creature
+    /// (DamageHero.TryClashTinkCollider).
+    /// </summary>
+    private static bool _clashing;
+
+    /// <summary>
+    /// Whether the moment that the game stands still for now goes half as long as the game has it (see
+    /// <see cref="OnFreezeMoment"/>).
+    /// </summary>
+    private static bool _halfMoment;
+
+    /// <summary>
+    /// Whether this game takes, at the word of another game, a step of a creature that a blow of another player set off
+    /// there, or a strike back at such a blow: it plays as the creature's own, but for the moment that the game stands
+    /// still for, which is the feel of the blow, played by the game of the player who struck, unless every game stands
+    /// still for it, as for a parry of the creature (see <see cref="IsEveryonesMoment"/>).
+    /// </summary>
+    public static bool TakesAnothersBlow { get; set; }
+
+    /// <summary>
+    /// What this game does once it is through with replaying a blow or touch of another player on an object of the
+    /// room, whatever it set off here, with the object, that player and the number of the strike in their game (see
+    /// CoopSave.TellStrikeDone); for one that the scene host's game passed on, the player who struck it (see
+    /// PassOnBlow).
+    /// </summary>
+    public static Action<GameObject, ushort, uint>? ReplayedStrike { get; set; }
+
+    /// <summary>
+    /// What this game does as a creature that every game runs by itself gives way to a blow of another player that
+    /// extracts from it, with their character here, that player and the number of the blow in their game (see
+    /// CoopSave.TakeOthersExtract).
+    /// </summary>
+    public static Action<HealthManager, GameObject, ushort, uint>? TakesOthersExtract { get; set; }
+
+    /// <summary>
+    /// Has a strike of another player on a creature that every game runs by itself, or on a part of it, wait in the
+    /// line of the creature, in its place among the steps of the game that runs it, with the object struck: where it
+    /// waits there behind others, or, where its thing cannot take it yet, as is told, in any case (see
+    /// CoopSave.LinesUp). Whether it waits there.
+    /// </summary>
+    public static Func<CoopHitUpdate, GameObject, bool, bool>? LinesUp { get; set; }
+
+    /// <summary>
+    /// Takes a strike that waited in the line of its creature (see <see cref="LinesUp"/>), returning whether this game
+    /// is through with it: false where its thing cannot take it yet, unless it is told to take it now all the same.
+    /// </summary>
+    public static Func<CoopHitUpdate, bool, bool>? TakesFromLine { get; private set; }
+
+    /// <summary>
+    /// Whether the blow of another player that is played here now found its creature with no health left, as its state
+    /// machines play its death here already, which the blow does not begin anew (see CoopSave.OnOwnCreatureStep).
+    /// </summary>
+    public static bool ReplayFoundNoHealth { get; private set; }
+
+    /// <summary>
+    /// Whether a copy of an attack of another player is hitting something here, which pays this game's player nothing.
+    /// </summary>
+    private bool _isMakingRemoteHit;
+
+    /// <summary>
+    /// The state that each state machine was in before it first changed state during a hit or touch of the local
+    /// player's attack, which tells whether the object answered it (see <see cref="AnswersAttack"/>).
+    /// </summary>
+    private readonly Dictionary<Fsm, FsmState?> _statesBefore = new();
+
+    /// <summary>
+    /// The counts of each state machine in <see cref="_statesBefore"/>, its numbers as they were when it first changed
+    /// state, for writing down what the hit or touch counted (see <see cref="DescribeMoves"/>).
+    /// </summary>
+    private readonly Dictionary<Fsm, int[]> _countsBefore = new();
+
+    /// <summary>
+    /// The state machines that the last hit or touch made through <see cref="AnswersAttack"/> moved on to another state,
+    /// with the state each was in before and its counts then (see <see cref="DescribeMoves"/>).
+    /// </summary>
+    private readonly List<(Fsm Fsm, FsmState? From, int[]? Counts)> _lastMoves = [];
+
+    /// <summary>
+    /// Whether a hit or touch of the local player's attack is being made, while the states are written down.
+    /// </summary>
+    private bool _watchingStates;
+
+    /// <summary>
+    /// The state machine of the room that a tink of the local player's hit tells of it, while the hit is made (see
+    /// <see cref="HitRoomTink"/>).
+    /// </summary>
+    private PlayMakerFSM? _toldByTink;
+
+    /// <summary>
+    /// What the tink told <see cref="_toldByTink"/> during the hit and it answered: each event, with the dice as it was
+    /// told and the way it took the state machine in the same breath (see <see cref="OnFsmSendEvent"/>).
+    /// </summary>
+    private readonly List<(string EventName, int[] Dice, SignWay? Way)> _toldRoom = [];
+
+    /// <summary>
+    /// Whether the way that <see cref="_toldByTink"/> takes as it is told is written down (see
+    /// <see cref="OnFsmSendEvent"/>): not for a thing that a creature threw, whose steps in the others' games go by the
+    /// holds of their own (see OnThrownTransition and ChaserTransition), which a walk would set past.
+    /// </summary>
+    private bool _tinkWayKept;
+
+    /// <summary>
+    /// What listens for the direction a tink or a hit response was struck in (see <see cref="OnSendHitInDirection"/>).
+    /// </summary>
+    private static readonly FieldInfo? HitInDirectionField =
+        typeof(HitResponseBase).GetField("HitInDirection", InstanceFlags);
+
+    /// <summary>
+    /// Whether the hit being made is one of the local player's on an object of the room that is there for the player
+    /// who strikes it, such as a tink (see <see cref="HitAsLocal"/>).
+    /// </summary>
+    private bool _localPersonalHit;
+
+    /// <summary>
+    /// The stand-in for what the partner struck a tink with, and the object it sits under (see
+    /// <see cref="ReplayHitInDirection"/>).
+    /// </summary>
+    private GameObject? _directionSource, _directionSourceRoot;
+
+    /// <summary>
+    /// Event raised when an attack of a player reaches a creature in this room, one of the local player's or the copy
+    /// of one of another player's, and when a player's blow takes health off one, however it comes (see
+    /// <see cref="TakeLoss"/>). With the creature and what struck the hit, if this game knows, for the outline of the
+    /// player's own hero in a fight (FightOutline), which goes on while a creature that was hit is alive.
+    /// </summary>
+    public event Action<HealthManager, GameObject?>? CreatureHitEvent;
+
+    public CoopHits(
+        NetClient netClient,
+        Dictionary<ushort, ClientPlayerData> playerData,
+        GamePatcher gamePatcher,
+        EntityManager entityManager,
+        Func<IReadOnlyCollection<ushort>> getMembers
+    ) {
+        _netClient = netClient;
+        _playerData = playerData;
+        _gamePatcher = gamePatcher;
+        _entityManager = entityManager;
+        _getMembers = getMembers;
+    }
+
+    /// <summary>
+    /// Whether the two-player save was checked with anyone, which is what has the local player's hits on shared
+    /// things go to the others rather than stay in this game.
+    /// </summary>
+    private bool HasMembers => _getMembers().Count > 0;
+
+    /// <summary>
+    /// The checked members who are in this room, by ID: the games that the local player's hits go to.
+    /// </summary>
+    private List<ushort> GetRoomMembers() {
+        var members = new List<ushort>();
+        foreach (var id in _getMembers()) {
+            if (_playerData.TryGetValue(id, out var member) && member.IsInLocalScene) {
+                members.Add(id);
+            }
+        }
+
+        members.Sort();
+        return members;
+    }
+
+    /// <summary>
+    /// Whether any checked member is in this room to be sent a hit.
+    /// </summary>
+    private bool IsAnyMemberInRoom() {
+        foreach (var id in _getMembers()) {
+            if (_playerData.TryGetValue(id, out var member) && member.IsInLocalScene) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Sends a blow of the local player: one on a creature that every game runs by itself, from a game that does not run
+    /// it, to the game that runs it alone, the game it was handed to (see CoopSave.OwnRunners) or else the scene
+    /// host's, which the server finds (see CoopTargets.SceneHostElseRoom), and which passes it on to the others as it
+    /// takes it (see PassOnBlow); anything else to every member in the room.
+    /// </summary>
+    /// <param name="update">The word of the blow.</param>
+    /// <param name="blow">The blow, as it was made here.</param>
+    /// <param name="place">The place that was kept for it before what it set off (see
+    /// ClientUpdateManager.KeepPlace).</param>
+    private void SendBlow(CoopHitUpdate update, Blow blow, PlaceInOrder place) {
+        update.Strike = blow.Number;
+        if (blow.Creature is not { } creature) {
+            SendToRoomMembers(update, place: place);
+        } else if (OwnCreatures.RunsHere(creature)) {
+            update.SetOff = blow.SetOff ?? new();
+            SendToRoomMembers(update, place: place);
+        } else if (GetRoomMembers().Count > 0) {
+            update.TargetId = OwnCreatures.RunnerOf(creature) is { Here: false } runner
+                ? runner.Player
+                : CoopTargets.SceneHostElseRoom;
+            update.ForRunner = true;
+            _netClient.UpdateManager.QueueInOrder(ServerUpdatePacketId.CoopHitUpdate, update, place);
+        }
+    }
+
+    /// <summary>
+    /// The creature that every game runs by itself that what is done to something is done to: the one that it is or is
+    /// a part of, or that it passes what it takes on to (see OwnCreatures.OwningHealth), or null for none.
+    /// </summary>
+    private static GameObject? CreatureStruck(Component struck) {
+        return struck is HealthManager health
+            ? OwnCreatures.OwningHealth(health)
+            : OwnCreatures.Owning(struck.gameObject);
+    }
+
+    /// <summary>
+    /// Sends a hit to every checked member in this room: the first of them gets the update itself and every other one
+    /// a copy of its own, since an update is queued as it is and goes to the one player it names.
+    /// </summary>
+    /// <param name="update">The update.</param>
+    /// <param name="except">A member who is not sent it, like the player whose hit it is.</param>
+    /// <param name="place">The place that was kept for it (see ClientUpdateManager.KeepPlace), or null for the next
+    /// one.</param>
+    /// <returns>Whether anyone was there to send it to.</returns>
+    private bool SendToRoomMembers(CoopHitUpdate update, ushort? except = null, PlaceInOrder? place = null) {
+        var members = GetRoomMembers();
+        if (except is { } id) {
+            members.Remove(id);
+        }
+
+        if (members.Count == 0) {
+            return false;
+        }
+
+        update.TargetId = members[0];
+        _netClient.UpdateManager.QueueInOrder(ServerUpdatePacketId.CoopHitUpdate, update, place);
+        for (var i = 1; i < members.Count; i++) {
+            var copy = update.Copy();
+            copy.TargetId = members[i];
+            _netClient.UpdateManager.QueueInOrder(ServerUpdatePacketId.CoopHitUpdate, copy, place);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Registers the hooks that send, filter and replay hits.
+    /// </summary>
+    public void RegisterHooks() {
+        _hooks.Change(
+            typeof(DamageEnemies).GetMethod("ProcessDamageBuffer", InstanceFlags),
+            DamageEnemiesOnProcessDamageBuffer
+        );
+        _hooks.Add(
+            typeof(HarpoonHook).GetMethod(nameof(HarpoonHook.HookEnd), InstanceFlags, null, Type.EmptyTypes, null),
+            new Action<Action<HarpoonHook>, HarpoonHook>(OnHookEnd)
+        );
+
+        foreach (var type in RangeCheckedTypes) {
+            _hooks.Change(
+                type.GetMethod(
+                    nameof(IHitResponder.Hit), InstanceFlags | BindingFlags.DeclaredOnly, null, [typeof(HitInstance)], null
+                ),
+                SkipRangeCheckWhileReplaying
+            );
+        }
+
+        foreach (var (type, field) in HitPauseFields) {
+            _hooks.Change(
+                type.GetMethod(
+                    nameof(IHitResponder.Hit), InstanceFlags | BindingFlags.DeclaredOnly, null, [typeof(HitInstance)], null
+                ),
+                il => LetReplaysPastHitPause(il, type, field)
+            );
+        }
+
+        _hooks.Add(
+            typeof(HeroController).GetMethod(
+                nameof(HeroController.AddSilk),
+                InstanceFlags,
+                null,
+                [typeof(int), typeof(bool), typeof(SilkSpool.SilkAddSource), typeof(bool)],
+                null
+            ),
+            new Action<Action<HeroController, int, bool, SilkSpool.SilkAddSource, bool>, HeroController, int, bool,
+                SilkSpool.SilkAddSource, bool>(OnAddSilk)
+        );
+        _hooks.Add(
+            typeof(global::GameManager).GetMethod(
+                nameof(global::GameManager.FreezeMoment),
+                InstanceFlags,
+                null,
+                [typeof(FreezeMomentTypes), typeof(Action)],
+                null
+            ),
+            new Action<Action<global::GameManager, FreezeMomentTypes, Action?>, global::GameManager, FreezeMomentTypes,
+                Action?>(OnFreezeMoment)
+        );
+        _hooks.Add(
+            typeof(global::GameManager).GetMethod(
+                nameof(global::GameManager.FreezeMoment),
+                InstanceFlags,
+                null,
+                [typeof(float), typeof(float), typeof(float), typeof(float), typeof(Action)],
+                null
+            ),
+            new Func<Func<global::GameManager, float, float, float, float, Action?, IEnumerator>, global::GameManager,
+                float, float, float, float, Action?, IEnumerator>(OnFreezeMomentTimes)
+        );
+        _hooks.Change(
+            typeof(HeroController).GetNestedTypes(BindingFlags.NonPublic)
+                .FirstOrDefault(type => type.Name.StartsWith("<StartRecoil>", StringComparison.Ordinal))
+                ?.GetMethod("MoveNext", InstanceFlags),
+            RecoilThroughHurtMoment
+        );
+        _hooks.Add(
+            typeof(DamageHero).GetMethod("TryClashTinkCollider", InstanceFlags, null, [typeof(Collider2D)], null),
+            new Action<Action<DamageHero, Collider2D>, DamageHero, Collider2D>(OnClashTink)
+        );
+        _hooks.Add(
+            typeof(RecoilEnemiesToRadius).GetMethod("FixedUpdate", InstanceFlags, null, Type.EmptyTypes, null),
+            new Action<Action<RecoilEnemiesToRadius>, RecoilEnemiesToRadius>(OnPullEnemies)
+        );
+        _hooks.Add(
+            typeof(TrackTriggerObjects).GetMethod("get_InsideCount", InstanceFlags),
+            new Func<Func<TrackTriggerObjects, int>, TrackTriggerObjects, int>(OnInsideCount)
+        );
+        _hooks.Add(
+            typeof(ThreadSpinner).GetMethod("AddSilkDelayed", InstanceFlags),
+            new Func<Func<ThreadSpinner, IEnumerator>, ThreadSpinner, IEnumerator>(OnThreadSpinnerAddSilkDelayed)
+        );
+        _hooks.Add(
+            typeof(Fsm).GetMethod("SwitchState", InstanceFlags, null, [typeof(FsmState)], null),
+            new Action<Action<Fsm, FsmState>, Fsm, FsmState>(OnSwitchState)
+        );
+        _hooks.Add(
+            typeof(PlayMakerFSM).GetMethod(nameof(PlayMakerFSM.SendEvent), InstanceFlags, null, [typeof(string)], null),
+            new Action<Action<PlayMakerFSM, string>, PlayMakerFSM, string>(OnFsmSendEvent)
+        );
+
+        // The dice that go with what the local player sets off and come with what the partner did
+        foreach (var (method, detour) in SharedDice.GetHooks()) {
+            _hooks.Add(method, detour);
+        }
+
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerTriggerEnter2D), "OnTriggerEnter2D"),
+            new Action<Action<PlayMakerTriggerEnter2D, Collider2D>, PlayMakerTriggerEnter2D, Collider2D>(OnTouchEnter)
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerTriggerStay2D), "OnTriggerStay2D"),
+            new Action<Action<PlayMakerTriggerStay2D, Collider2D>, PlayMakerTriggerStay2D, Collider2D>(OnTouchStay)
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerTriggerExit2D), "OnTriggerExit2D"),
+            new Action<Action<PlayMakerTriggerExit2D, Collider2D>, PlayMakerTriggerExit2D, Collider2D>(OnTouchExit)
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(CustomPlayMakerTriggerStay2D), "OnTriggerStay2D"),
+            new Action<Action<CustomPlayMakerTriggerStay2D, Collider2D>, CustomPlayMakerTriggerStay2D, Collider2D>(
+                OnCustomTouchStay
+            )
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerUnity2DProxy), ProxyEnter),
+            new Action<Action<PlayMakerUnity2DProxy, Collider2D>, PlayMakerUnity2DProxy, Collider2D>(OnProxyTouchEnter)
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerUnity2DProxy), ProxyStay),
+            new Action<Action<PlayMakerUnity2DProxy, Collider2D>, PlayMakerUnity2DProxy, Collider2D>(OnProxyTouchStay)
+        );
+        _hooks.Add(
+            GetTouchMethod(typeof(PlayMakerUnity2DProxy), ProxyExit),
+            new Action<Action<PlayMakerUnity2DProxy, Collider2D>, PlayMakerUnity2DProxy, Collider2D>(OnProxyTouchExit)
+        );
+        _hooks.Add(
+            typeof(HeroController).GetMethod(
+                nameof(HeroController.NailHitEnemy),
+                InstanceFlags,
+                null,
+                [typeof(HealthManager), typeof(HitInstance)],
+                null
+            ),
+            new Action<Action<HeroController, HealthManager, HitInstance>, HeroController, HealthManager, HitInstance>(
+                OnNailHitEnemy
+            )
+        );
+        _hooks.Add(
+            typeof(DamageEnemies).GetMethod(
+                "DoDamage", InstanceFlags, null, [typeof(GameObject), typeof(bool)], null
+            ),
+            new Func<Func<DamageEnemies, GameObject, bool, bool>, DamageEnemies, GameObject, bool, bool>(OnDoDamage)
+        );
+
+        // Hooked by the game patcher, before the tink's own rewritten method that calls it (GamePatcher)
+        GamePatcher.HitInDirectionDetour = OnSendHitInDirection;
+
+        RegisterThrownHooks();
+        RegisterSignalHooks();
+        RegisterLagHitHooks();
+        RegisterLossHooks();
+        RegisterOwnTagHooks();
+        RegisterBreakHooks();
+        RegisterNoiseHooks();
+        RegisterCannonHooks();
+        RegisterPushHooks();
+        TakesFromLine = TakeFromLine;
+        MonoBehaviourUtil.Instance.OnLateUpdateEvent += TakeWaiting;
+        MonoBehaviourUtil.Instance.OnLateUpdateEvent += UpdateChasers;
+    }
+
+    /// <summary>
+    /// Disposes the hooks and the objects that replayed hits come from.
+    /// </summary>
+    public void DeregisterHooks() {
+        GamePatcher.HitInDirectionDetour = null;
+
+        _hooks.TakeOff();
+        MonoBehaviourUtil.Instance.OnLateUpdateEvent -= TakeWaiting;
+        MonoBehaviourUtil.Instance.OnLateUpdateEvent -= UpdateChasers;
+        _waiting.Clear();
+        _heldChasers.Clear();
+        ForgetThrownThings();
+        ForgetToldNoises();
+        _isMakingRemoteHit = false;
+
+        if (_hitSource != null) {
+            Object.Destroy(_hitSource);
+        }
+
+        if (_movingHitSource != null) {
+            Object.Destroy(_movingHitSource.gameObject);
+        }
+
+        if (_touchSource != null) {
+            Object.Destroy(_touchSource.gameObject);
+        }
+
+        if (_directionSourceRoot != null) {
+            Object.Destroy(_directionSourceRoot);
+        }
+
+        _hitSource = null;
+        _movingHitSource = null;
+        _touchSource = null;
+        _directionSource = null;
+        _directionSourceRoot = null;
+    }
+
+    /// <summary>
+    /// Replays a hit or touch of the partner on this game's object of what they hit or touched.
+    /// </summary>
+    public void OnCoopHitUpdate(CoopHitUpdate update) {
+        if (!_getMembers().Contains(update.PlayerId) || !_playerData.TryGetValue(update.PlayerId, out var member) ||
+            !member.IsInLocalScene) {
+            return;
+        }
+
+        // A blow that the scene host's game passes on is of the player who struck (see PassOnBlow)
+        update.Teller = update.PlayerId;
+        if (update.PassedOn) {
+            update.PlayerId = update.Striker;
+        }
+
+        update.CameAt = Time.unscaledTime;
+        TakeOrWait(update);
+    }
+
+    /// <summary>
+    /// Plays here what another game told, marked as such while it lasts (see <see cref="Blow"/>): it neither pays this
+    /// game's player nor throws them back, and what it strikes goes by the ranges set for it (see
+    /// <see cref="SetReplayedRanges"/>).
+    /// </summary>
+    /// <param name="update">The word of it.</param>
+    /// <param name="on">What it is done to here.</param>
+    /// <param name="what">What kind of thing it is, as a word.</param>
+    /// <param name="play">Plays it.</param>
+    /// <returns>Whether it played through.</returns>
+    private bool Replay(CoopHitUpdate update, Component on, string what, Action play) {
+        using var blow = Blow.Replay(update, CreatureStruck(on));
+        try {
+            _gamePatcher.RunAsRemoteHit(play);
+
+            // A blow on a creature that this game runs goes on to the others with what it set off here (see PassOnBlow)
+            if (update.ForRunner && blow.Creature is { } creature && OwnCreatures.RunsHere(creature)) {
+                update.SetOff = blow.SetOff ?? new();
+            }
+
+            return true;
+        } catch (Exception e) {
+            Logger.Warn($"Could not replay the {what} of the partner on {update.Path}:\n{e}");
+            NoteTraffic(update.Scene, update.Path, $"got a {what} through {update.Responder}, whose replay failed");
+            return false;
+        } finally {
+            ReplayedRanges.Clear();
+            StruckStates.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Replays a hit of the partner's attack on the local copy of the object of the room that it hit, through the same
+    /// part that took it in their game.
+    /// </summary>
+    /// <returns>Whether this game is through with it: false where the thing cannot take it yet (see
+    /// <see cref="WaitTime"/>).</returns>
+    private bool ReplayHit(CoopHitUpdate update) {
+        var type = typeof(IHitResponder).Assembly.GetType(update.Responder);
+        if (type == null || !typeof(IHitResponder).IsAssignableFrom(type)) {
+            NotReplayed(update, "hit", "that kind of object is unknown here");
+            return true;
+        }
+
+        if (IsPersonal(type)) {
+            return true;
+        }
+
+        var target = FindPlace(update);
+        if (target == null) {
+            // What a summon lost there before it is made here it loses here too
+            if (update.Took != 0 && OwnCreatures.IsSummonPlace(update.Path)) {
+                OwnLosses.OweToSummon(update.Path, update.Took, update.Sets);
+            }
+
+            NotReplayed(update, "hit", "the object is not here");
+            FreezeForUnplayedCriticalHit(update);
+            return true;
+        }
+
+        var components = target.GetComponents(type);
+        if (update.Index >= components.Length) {
+            NotReplayed(update, "hit", $"the object has only {components.Length} parts of that kind here");
+            return true;
+        }
+
+        var component = components[update.Index];
+        if (component is not IHitResponder responder) {
+            return true;
+        }
+
+        // One that is not out here yet loses what it lost there all the same
+        if (component is Behaviour { isActiveAndEnabled: false }) {
+            if (component is HealthManager notOut && OwnCreatures.OwningHealth(notOut) != null) {
+                OwnLosses.TakeOff(notOut, update.Took, update.Sets);
+            }
+
+            NotReplayed(update, "hit", "the object is switched off here");
+            FreezeForUnplayedCriticalHit(update);
+            return true;
+        }
+
+        if (!IsRoomObject(component)) {
+            NotReplayed(update, "hit", "the object is not a part of the room here");
+            return true;
+        }
+
+        // A person in a talk with a player is busy, and no blow moves them (see BusyPeople)
+        if (component is not HealthManager && BusyPeople.IsBusy(component)) {
+            NotReplayed(update, "hit", "they are in a talk with a player, and busy");
+            return true;
+        }
+
+        if (MayWait(update) && IsBetweenHits(target)) {
+            return false;
+        }
+
+        if (!TryReadHit(update.Hit, out var hit, out var source)) {
+            Logger.Warn($"Could not read a hit of the partner on {update.Path}");
+            return true;
+        }
+
+        // A blow by no player has nobody that what it struck would go after (see TakeByNoPlayer)
+        if (!update.ByNoPlayer) {
+            TurnThrownToStriker(target, update);
+        }
+
+        var sourceObject = GetHitSource(source);
+        hit.Source = sourceObject;
+
+        // A blow on a creature that every game runs by itself goes here as it went in the game of the player who
+        // struck, which says whether the creature blocked it there or kept the nail off itself there, and is not judged
+        // again by what the creature does here as it comes (USER 11-17 "这一刀有没有让怪物掉血本来就要让房主知道的吧", "不
+        // 需要重放啊", "就让客机说有没有被挡住"). One that it took there it takes here as the wound that it was (see
+        // TakeAsWound), one that it kept off so there it takes nothing of here either (see TakeAsImmune), and one that
+        // it blocked there takes no health anywhere and is blocked here as the game does (see TakeAsBlock). A blow of a
+        // player whose game is not the scene host's comes to the others from the scene host's game as that game takes
+        // it (see SendBlow; USER 11-17 "我觉得应该是房主跟其他人说boss的这一招格挡挡到了")
+        // A blow of the partner on a creature that every game runs by itself counts for this player's journal too, as a
+        // blow of the player does (see OwnCreatures.AwardJournalKill), and one by no player as what dealt it counted
+        // there (see CoopHitUpdate.AwardsJournal)
+        if (component is HealthManager ownHealth && OwnCreatures.OwningHealth(ownHealth) != null &&
+            (!update.ByNoPlayer || update.AwardsJournal)) {
+            OwnCreatures.AwardJournalKill(ownHealth);
+        }
+
+        // An object that takes a hit only while the player is near goes by where the partner stood in their game. A blow
+        // by no player goes by no player at all
+        GameObject? striker = null;
+        if (!update.ByNoPlayer) {
+            SetReplayedRanges(target, source.Ranges);
+            striker = _playerData.TryGetValue(update.PlayerId, out var partner) ? partner.PlayerObject : null;
+        }
+
+        Func<IHitResponder.HitResponse> strike = component is not HealthManager creature
+            ? () => responder.Hit(hit)
+            : update.Blocked
+                ? () => TakeAsBlock(creature, hit)
+                : update.ExtraDamage
+                    ? () => TakeAsExtraDamage(creature, hit, update.Tag)
+                    : update.Immune
+                        ? () => TakeAsImmune(creature)
+                        : !update.ByNoPlayer && HitCounters.Extracts(creature, hit) &&
+                          OwnCreatures.Has(creature.gameObject)
+                            ? () => TakeAsExtract(creature, striker, update.PlayerId, update.Strike)
+                            : () => TakeAsWound(creature, hit);
+        var response = default(IHitResponder.HitResponse);
+        var answered = false;
+        var deaths = OwnCreatures.DeathsOf(component.gameObject);
+        var played = Replay(update, component, "hit", () => {
+            Blow.Now!.Critical = hit.CriticalHit;
+            using var loss = new Loss(component as HealthManager, update);
+            answered = AnswersAttack(
+                () => SharedDice.Throw(
+                    source.Dice, () => response = HitRoomObject(strike, component, striker, source.Beside)
+                ),
+                source.HitName
+            );
+        });
+        if (_movingHitSource != null) {
+            _movingHitSource.linearVelocity = Vector2.zero;
+        }
+
+        if (!played) {
+            return true;
+        }
+
+        // One that this game passes on says so to the others where the creature died of it here (see PassOnBlow)
+        update.Killed |= OwnCreatures.DeathsOf(component.gameObject) > deaths;
+        NoteCounter(component.gameObject);
+        NoteReplayed(
+            update, "hit", response.response != IHitResponder.Response.None || answered, DescribeMoves(component)
+        );
+
+        ReplayedStrike?.Invoke(component.gameObject, update.PlayerId, update.Strike);
+        return true;
+    }
+
+    /// <summary>
+    /// Passes on to the others in the room a blow of another member's player on a creature that every game runs by
+    /// itself, which came to this game as the scene host's (see SendBlow), as this game is through with it, naming
+    /// whose it is: it comes to them after the steps that the creature took here before it and before those that it set
+    /// off, as a blow of the scene host's player does. Sent to every game at once, a third player's blow came to a
+    /// game that follows a while before the scene host's step into the hurt, and the creature there, a moment behind,
+    /// could get through the hurt meanwhile to the state of a step from before the blow that it was to get to by
+    /// itself, and take its new state for that step (review of 8c03028; USER 12-09 "不能总是房主来转发吗", "我的意思是照
+    /// 这个改"). Also by a game that does not run the creature now: the game of the player who struck had not heard yet
+    /// that it was handed to another, and the others get it from here all the same, the game that runs it too (see
+    /// CoopSave.OwnRunners).
+    /// </summary>
+    /// <param name="update">The blow.</param>
+    /// <param name="place">The place that was kept for it before what it set off here (see
+    /// ClientUpdateManager.KeepPlace).</param>
+    private void PassOnBlow(CoopHitUpdate update, PlaceInOrder place) {
+        var told = update.Copy();
+        told.PassedOn = true;
+        told.ForRunner = false;
+        told.Striker = update.PlayerId;
+        if (SendToRoomMembers(told, update.PlayerId, place)) {
+            NoteTraffic(
+                update.Scene, update.Path, $"passed on a hit of player {update.PlayerId} on {update.Responder}"
+            );
+        }
+    }
+
+    /// <summary>
+    /// IL hook that lets <see cref="OnDamagerHit"/> make each hit of an attack on the objects it touched.
+    /// </summary>
+    private void DamageEnemiesOnProcessDamageBuffer(ILContext il) {
+        try {
+            var c = new ILCursor(il);
+
+            c.GotoNext(
+                MoveType.Before,
+                i => i.MatchCallvirt(typeof(IHitResponder), nameof(IHitResponder.Hit))
+            );
+
+            // Replace the call of IHitResponder.Hit with a call that also gets the attack
+            c.Remove();
+            c.Emit(OpCodes.Ldarg_0);
+            c.EmitDelegate<Func<IHitResponder, HitInstance, DamageEnemies, IHitResponder.HitResponse>>(OnDamagerHit);
+        } catch (Exception e) {
+            Logger.Error($"Could not change DamageEnemies#ProcessDamageBuffer IL:\n{e}");
+        }
+    }
+
+    /// <summary>
+    /// IL hook for the hit method of an object that only takes hits in a range, which lets replayed hits skip the check
+    /// of that range.
+    /// </summary>
+    private void SkipRangeCheckWhileReplaying(ILContext il) {
+        try {
+            var c = new ILCursor(il);
+            var found = false;
+
+            while (c.TryGotoNext(
+                       MoveType.Before,
+                       i => i.MatchCallvirt(typeof(TrackTriggerObjects), "get_IsInside")
+                   )) {
+                c.Remove();
+                c.EmitDelegate<Func<TrackTriggerObjects, bool>>(trigger => Blow.IsReplayed || trigger.IsInside);
+                found = true;
+            }
+
+            if (!found) {
+                Logger.Warn($"Could not find the range check in {il.Method.DeclaringType.Name}#{il.Method.Name}");
+            }
+        } catch (Exception e) {
+            Logger.Error($"Could not change the range check of {il.Method.DeclaringType.Name}#{il.Method.Name}:\n{e}");
+        }
+    }
+
+    /// <summary>
+    /// IL hook for the hit method of an object that takes no other hit for a moment after one (see
+    /// <see cref="HitPauseFields"/>), which lets a replayed hit through that moment. The hit counted in the partner's
+    /// game, so it counts here too: two hits that came a moment apart there can arrive closer together here, or in one
+    /// frame after a slow one, and the second was turned away (USER 10-26: a lamp struck twice by one throw of the
+    /// needle). A replayed hit still starts that moment here, so a hit of the local player right after it is turned
+    /// away, and is then not sent either.
+    /// </summary>
+    private void LetReplaysPastHitPause(ILContext il, Type type, string field) {
+        try {
+            var c = new ILCursor(il);
+            if (!c.TryGotoNext(MoveType.After, i => i.MatchLdfld(type, field))) {
+                Logger.Warn($"Could not find the moment after a hit in {type.Name}#{il.Method.Name}");
+                return;
+            }
+
+            // When the last hit came, or when the moment after it ends, as long ago as can be for a replayed hit. A
+            // thing that breaks and didn't count the hit in the partner's game is still in that moment for it here
+            if (type == typeof(Breakable)) {
+                c.EmitDelegate<Func<double, double>>(time => Blow.Now?.Told is not { } told ? time
+                    : told.Uncounted ? double.PositiveInfinity : double.NegativeInfinity);
+            } else {
+                c.EmitDelegate<Func<double, double>>(time => Blow.IsReplayed ? double.NegativeInfinity : time);
+            }
+        } catch (Exception e) {
+            Logger.Error($"Could not change the moment after a hit in {type.Name}#{il.Method.Name}:\n{e}");
+        }
+    }
+
+    /// <summary>
+    /// Hook for <see cref="HeroController.AddSilk(int, bool, SilkSpool.SilkAddSource, bool)"/>, which keeps a replayed
+    /// hit, or the copy of a swing of the partner, from giving the local player silk.
+    /// </summary>
+    private void OnAddSilk(
+        Action<HeroController, int, bool, SilkSpool.SilkAddSource, bool> orig,
+        HeroController self,
+        int amount,
+        bool heroEffect,
+        SilkSpool.SilkAddSource source,
+        bool forceCanBindEffect
+    ) {
+        // The second of these is what a silk barrier is paid out of. The copy of the partner's swing is a real swing
+        // here, and the things it is allowed to touch take its hit for real: that is how the barrier the two of them
+        // are cutting through comes down for both of them, which is what it is for. What it must not do is pay. The
+        // silk is handed out by the barrier itself, a piece at a time as it is cut, so one player cutting paid both
+        // of them - and it cannot be taken out of the barrier, since the barrier here is the same one the player
+        // whose swing it really is will cut through themselves.
+        if (Blow.IsReplayed || _isMakingRemoteHit) {
+            return;
+        }
+
+        orig(self, amount, heroEffect, source, forceCanBindEffect);
+    }
+
+    /// <summary>
+    /// Hook for the number of things inside a range of an object, which gives the ranges of an object whose hit or
+    /// touch is being replayed the number they had in the game of the partner who struck. An object that takes a hit
+    /// only while the player is near counts the player of its own game, and here that is the player who did not strike.
+    /// </summary>
+    private int OnInsideCount(Func<TrackTriggerObjects, int> orig, TrackTriggerObjects self) {
+        return Blow.IsReplayed && ReplayedRanges.TryGetValue(self, out var range) ? range.Inside : orig(self);
+    }
+
+    /// <summary>
+    /// While a hit or touch of the partner is replayed, what an alert range of the object said in their game when they
+    /// struck: whether a player was near. What such a range says here goes by who stands where in this game. Asked by
+    /// the answer that <see cref="GamePatcher"/> gives for alert ranges.
+    /// </summary>
+    /// <param name="alertRange">The alert range.</param>
+    /// <param name="inRange">What it said in the partner's game.</param>
+    /// <returns>Whether the range is one of the object whose hit or touch is being replayed.</returns>
+    public static bool TryGetReplayedInRange(AlertRange alertRange, out bool inRange) {
+        var replayed = ReplayedRanges.TryGetValue(alertRange, out var range);
+        inRange = range.InRange;
+        return replayed;
+    }
+
+    /// <summary>
+    /// Hook for the routine that pays the silk of a spool a moment after it was hit, which keeps a replayed hit of the
+    /// partner from paying the local player. The routine pays when the replay is over and <see cref="OnAddSilk"/> can
+    /// no longer tell whose hit it was, so it is not started for one at all.
+    /// </summary>
+    private IEnumerator OnThreadSpinnerAddSilkDelayed(Func<ThreadSpinner, IEnumerator> orig, ThreadSpinner self) {
+        return Blow.IsReplayed || _isMakingRemoteHit ? Array.Empty<object>().GetEnumerator() : orig(self);
+    }
+
+    /// <summary>
+    /// Hook for <see cref="HeroController.NailHitEnemy"/>, which keeps a replayed hit, or the copy of a swing of the
+    /// partner, from paying the local player for landing it.
+    ///
+    /// This is what the health of an enemy calls on the player who hit it, and everything it hands out it hands to
+    /// <see cref="HeroController.instance"/> - healing on a hit, the time a crest's own state is kept alive for, the
+    /// effect that goes with it. In a game with one player that is the only player there is.
+    ///
+    /// Creatures whose hits are replayed never reach it from a copy of the partner's swing, because such a copy is
+    /// turned away before it touches them at all. Enemies that nothing is told of are a different matter: each game
+    /// runs its own, and the copy of the swing is exactly what makes the one here take the same hit as the one over
+    /// there. That is wanted. What is not wanted is that it pays for it twice - once over there to the player who
+    /// really swung, and once here to the player who did not.
+    /// </summary>
+    private void OnNailHitEnemy(
+        Action<HeroController, HealthManager, HitInstance> orig,
+        HeroController self,
+        HealthManager target,
+        HitInstance hit
+    ) {
+        if (Blow.IsReplayed || _isMakingRemoteHit) {
+            return;
+        }
+
+        orig(self, target, hit);
+    }
+
+    /// <summary>
+    /// Has a copy of the partner's attack strike without the crest of this game's player. The game works out what the
+    /// crest does to a strike of the hero from the one hero it knows, this game's own (DamageEnemies.DoDamage): the
+    /// critical hits of the wanderer's crest, the rage of the beast's, the combo of the hunter's and the strength a
+    /// taunt leaves - and a copy of the partner's swing is a strike of the hero to it. So the partner's swings landed
+    /// this player's critical hits here, with their flash and their sound, where the partner had none, and used up a
+    /// critical hit or the strength of a taunt that this player had waiting (USER 10-29: "我朋友用猎手纹章，在我这里打出了
+    /// 漫游者纹章的暴击效果，音效和特效。但是我朋友那边就没有"). While the copy works out its strike they are taken off this
+    /// player and put back right after: nothing else runs in between, as the strike is only kept for later then. What
+    /// the partner's own crest did to their strike shows with the replay of their hit.
+    /// </summary>
+    private static bool OnDoDamage(
+        Func<DamageEnemies, GameObject, bool, bool> orig,
+        DamageEnemies self,
+        GameObject target,
+        bool isFirstHit
+    ) {
+        var hero = HeroController.instance;
+        if (hero == null) {
+            return orig(self, target, isFirstHit);
+        }
+
+        if (!RemoteAttackComponent.IsRemoteAttack(self.gameObject)) {
+            // An attack works out whether it is the hero's as it starts, which the game does the frame after it first
+            // came out: a blow of the hero's own before that was no player's, and took no health where this game isn't
+            // the scene host's (the friend's first dash of the harpoon that evening, log of 12-01 20:14:53.447)
+            if (!self.started && self.transform.IsChildOf(hero.transform)) {
+                self.sourceIsHero = true;
+            }
+
+            return orig(self, target, isFirstHit);
+        }
+
+        var wanderer = hero.WandererState;
+        var warrior = hero.warriorState;
+        var hunter = hero.hunterUpgState;
+        var taunt = hero.silkTauntEffectTimeLeft;
+        try {
+            var noCritical = wanderer;
+            noCritical.QueuedNextHitCritical = false;
+            noCritical.CriticalHitsLocked = true;
+            hero.WandererState = noCritical;
+            hero.warriorState.IsInRageMode = false;
+            hero.hunterUpgState.CurrentMeterHits = 0;
+            hero.silkTauntEffectTimeLeft = 0f;
+
+            return orig(self, target, isFirstHit);
+        } finally {
+            hero.WandererState = wanderer;
+            hero.warriorState = warrior;
+            hero.hunterUpgState = hunter;
+            hero.silkTauntEffectTimeLeft = taunt;
+        }
+    }
+
+    /// <summary>
+    /// Hook for <see cref="global::GameManager.FreezeMoment(FreezeMomentTypes, Action)"/>, which keeps a replayed hit,
+    /// and what another player's blow set off (see <see cref="TakesAnothersBlow"/>), from pausing the game of the local
+    /// player for a moment, but for the moments that every game in the room stands still for (see
+    /// <see cref="IsEveryonesMoment"/>). A clash or a parry of this game's player, which no other game plays by itself,
+    /// plays here whatever this game is taking from another, as a creature's step that hurts the hero at once, and is
+    /// told to the others, which stand still for it as they hear it (see <see cref="TellFreeze"/>; review).
+    ///
+    /// A blow of the local player's bind with the Witch crest stands every game still too, told like a clash (USER
+    /// 12-07 "把女巫纹章那个缚丝改成所有人都停"). Before, it stood only the binder's game still, half as long (D139). A
+    /// moment that stopped only the creature it acted on and the player whose moment it was (D150, 273a6e7 to
+    /// f097736b) is gone again: USER 12-20 "还有那个格挡只停怪和角色本身的改动回退掉，还是回到都停吧，这个改动问题很多".
+    /// The burst of the local player's trap stands no game still while others play the save (see
+    /// <see cref="LocalToolMoment"/>).
+    /// </summary>
+    private void OnFreezeMoment(
+        Action<global::GameManager, FreezeMomentTypes, Action?> orig,
+        global::GameManager self,
+        FreezeMomentTypes type,
+        Action? onFinish
+    ) {
+        // The burst of the local player's trap stands no game still while others play the save (see LocalToolMoment)
+        if (HasMembers && LocalToolMoment() is { } tool) {
+            Logger.Info(
+                $"[Tools] This player's '{tool.PrefabName}' ({tool.Id}) stands no game still, as others play " +
+                $"the save ({type})"
+            );
+            onFinish?.Invoke();
+            return;
+        }
+
+        // One that another game told of is told no one again (see FreezeAsTold)
+        if (_freezingAsTold) {
+            orig(self, type, onFinish);
+            return;
+        }
+
+        if (_clashing || IsLocalParry() || IsLocalBindBlow(type)) {
+            TellFreeze(type);
+        } else if ((Blow.IsReplayed || TakesAnothersBlow) && !IsEveryonesMoment(type)) {
+            onFinish?.Invoke();
+            return;
+        }
+
+        orig(self, type, onFinish);
+    }
+
+    /// <summary>
+    /// Whether this game stands still now as the game of another member told it to (see <see cref="FreezeAsTold"/>).
+    /// </summary>
+    private static bool _freezingAsTold;
+
+    /// <summary>
+    /// Whether the game stands still now for a blow of the bind of this game's player with the Witch crest, which no
+    /// other game plays by itself, as the bind is this game's player's own.
+    /// </summary>
+    private bool IsLocalBindBlow(FreezeMomentTypes type) {
+        return type == FreezeMomentTypes.WitchBindHit && !Blow.IsReplayed && !TakesAnothersBlow;
+    }
+
+    /// <summary>
+    /// Hook for the routine that stands the game still for a moment
+    /// (<see cref="global::GameManager.FreezeMoment(float, float, float, float, Action)"/>), which the moments that go
+    /// half as long (see <see cref="OnFreezeMoment"/>) get with half of each of the times that the game gives them.
+    /// </summary>
+    private static IEnumerator OnFreezeMomentTimes(
+        Func<global::GameManager, float, float, float, float, Action?, IEnumerator> orig,
+        global::GameManager self,
+        float rampDownTime,
+        float waitTime,
+        float rampUpTime,
+        float targetSpeed,
+        Action? onFinish
+    ) {
+        return _halfMoment
+            ? orig(self, rampDownTime / 2f, waitTime / 2f, rampUpTime / 2f, targetSpeed, onFinish)
+            : orig(self, rampDownTime, waitTime, rampUpTime, targetSpeed, onFinish);
+    }
+
+    /// <summary>
+    /// The thing of a tool of the local player whose state machine stands the game still for a moment by an action of
+    /// its own, while it does: the trap of the Sting Shard ('Tool Barb') as it bursts ('Burst Antic Short'), the only
+    /// one of the hero's thrown things with such an action (by a scan of their state machines, 12-15). It stood the
+    /// game of its player alone still, as the copies of it in the others' games run no such action (see
+    /// ToolCopies.QuietActionPrefixes), and left the creatures of that game that much behind theirs: about 0.08 s at
+    /// 20:41:47 of 12-12, when two creatures that blow themselves up as they land came down that much later in the game
+    /// of the player of the trap, and the word of their deaths from the scene host's game came first. While others play
+    /// the save it stands no game still (USER 12-15 "改成联机不停").
+    /// </summary>
+    private static TrackedTool? LocalToolMoment() {
+        return FsmExecutionStack.ExecutingAction is global::FreezeMoment or global::FreezeMomentV2 &&
+               FsmExecutionStack.ExecutingFsm?.GameObject is { } thing && thing != null &&
+               thing.TryGetComponent<TrackedTool>(out var tool) && tool.Live
+            ? tool
+            : null;
+    }
+
+    /// <summary>
+    /// Whether a moment that the game stands still for, set off here by the blow of another player, stands every game
+    /// in the room still, as it stood the game of the player who struck. A moment that one game stood still for alone
+    /// left its creatures that much behind those of the others, and they jumped where a step of the scene host's set
+    /// them right (USER 12-04 "一招之内如果拉开差距还是会瞬移"). These are:
+    /// <list type="bullet">
+    /// <item>The slow motion of what the blow ended - a battle, a boss, a race - which is everyone's as the end is: it
+    /// played for the player of the last blow alone (USER 12-01 "这个遭遇战没有结算慢放是正常的吗").</item>
+    /// <item>A critical hit, which the replay of the blow plays as there (HealthManager.TakeDamage).</item>
+    /// <item>A creature's answer to a blow that it blocked, like the counter of the lace, by the state that the game
+    /// takes it to as it blocks (see CoopSave.AnswersABlock).</item>
+    /// </list>
+    /// A clash and a parry stood only the game of the player who struck still before: Luminary's game stood still at
+    /// the knight's parry of the user's blow too, which looked as if she had struck it, and was kept from it (her log
+    /// of 11-19, 20:39:42.224; USER "我朋友背对着boss的刀光但是弹刀到了"). They stand every game still now (USER 12-04
+    /// "我倾向于拼刀和弹反还有暴击可以真的停", "做吧"). A hurt stands only the hurt player's game still, half as long
+    /// while others play the save (see <see cref="HurtMoment"/>). A blow of a bind with the Witch crest stands every
+    /// game still, told like a clash (see <see cref="OnFreezeMoment"/>).
+    /// </summary>
+    private static bool IsEveryonesMoment(FreezeMomentTypes type) {
+        if (type is FreezeMomentTypes.BossDeathStrike or FreezeMomentTypes.BossDeathSlow or
+            FreezeMomentTypes.EnemyBattleEndSlow or FreezeMomentTypes.RaceWinSlow) {
+            return true;
+        }
+
+        if (type == FreezeMomentTypes.HeroDamageShort && Blow.Now is { Critical: true } blow) {
+            Logger.Info(
+                $"[Strikes] The critical hit of player {blow.Player}'s blow stands this game still too ({type})"
+            );
+            return true;
+        }
+
+        if (FsmExecutionStack.ExecutingFsm is { } fsm && CoopSave.AnswersABlock(fsm)) {
+            Logger.Info(
+                $"[Strikes] '{fsm.GameObject.name}' answers in '{fsm.ActiveStateName}' of '{fsm.Name}' a blow of " +
+                $"another player that it blocked, which stands this game still too ({type})"
+            );
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Stands this game still for a critical hit of another player's blow on a creature that took health of it there,
+    /// which is not replayed here, as the creature is not here, not out, or died of it there already: the moment is
+    /// everyone's (see <see cref="IsEveryonesMoment"/>), and the replay, which would play it, does not come (review).
+    /// </summary>
+    private static void FreezeForUnplayedCriticalHit(CoopHitUpdate update) {
+        if (update.Took <= 0 || !TryReadHit(update.Hit, out var hit, out _) || !hit.CriticalHit) {
+            return;
+        }
+
+        Logger.Info(
+            $"[Strikes] The critical hit of player {update.PlayerId}'s blow on '{update.Path}', not played here, " +
+            "stands this game still too"
+        );
+        global::GameManager.instance.FreezeMoment(FreezeMomentTypes.HeroDamageShort, null);
+    }
+
+    /// <summary>
+    /// Whether the game stands still now for a parry of this game's player: its silk skill that parries an attack
+    /// (Cross Stitch) stands it still as the state machine of the hero's silk skills goes to its clash.
+    /// </summary>
+    private static bool IsLocalParry() {
+        var hero = HeroController.SilentInstance;
+        return hero != null && hero.silkSpecialFSM != null &&
+               FsmExecutionStack.ExecutingFsm == hero.silkSpecialFSM.Fsm &&
+               hero.silkSpecialFSM.ActiveStateName == ParryClashState;
+    }
+
+    /// <summary>
+    /// Hook for DamageHero.TryClashTinkCollider, which works out a clash of the needle of this game's player with an
+    /// attack of a creature: the moment that it stands the game still for is told to the others (see
+    /// <see cref="OnFreezeMoment"/>). The attacks of the characters of other players never clash here, as their copies
+    /// do not parry (DamageAnimationEffect.FixRemoteAttack).
+    /// </summary>
+    private static void OnClashTink(Action<DamageHero, Collider2D> orig, DamageHero self, Collider2D collider) {
+        _clashing = true;
+        try {
+            orig(self, collider);
+        } finally {
+            _clashing = false;
+        }
+    }
+
+    /// <summary>
+    /// Tells every other member in the room of a moment that this game stands still for by a clash, a parry or a bind
+    /// blow of its player, which no other game plays by itself, as the needle, the parry and the bind are this game's
+    /// player's own. Theirs stand still for it too as they hear it, for as long (see <see cref="FreezeAsTold"/>).
+    /// </summary>
+    private void TellFreeze(FreezeMomentTypes type) {
+        var scene = SceneManager.GetActiveScene().name;
+        var what = _clashing ? "clash" : type == FreezeMomentTypes.WitchBindHit ? "bind blow" : "parry";
+        if (SendToRoomMembers(new CoopHitUpdate {
+                Kind = CoopHitKind.Freeze, Scene = scene, Responder = what, Index = (byte) type
+            })) {
+            Logger.Info(
+                $"[Strikes] {scene}: the {what} of the local player stands the game still ({type}), as told to the room"
+            );
+        }
+    }
+
+    /// <summary>
+    /// Stands this game still for a clash or a parry of the player of another member in this room as their game stood
+    /// still for it (see <see cref="TellFreeze"/>), from when the word comes, for as long as there.
+    /// </summary>
+    private static void FreezeAsTold(CoopHitUpdate update) {
+        var type = (FreezeMomentTypes) update.Index;
+        Logger.Info(
+            $"[Strikes] {update.Scene}: the {update.Responder} of player {update.PlayerId} stands this game still " +
+            $"too ({type})"
+        );
+        _freezingAsTold = true;
+        try {
+            global::GameManager.instance.FreezeMoment(type, null);
+        } finally {
+            _freezingAsTold = false;
+        }
+    }
+
+    /// <summary>
+    /// IL hook on the routine of the local hero's recoil from a hurt (HeroController.StartRecoil), which has the moment
+    /// that it stands the game still for go through <see cref="HurtMoment"/>.
+    /// </summary>
+    private void RecoilThroughHurtMoment(ILContext il) {
+        try {
+            var c = new ILCursor(il);
+            c.GotoNext(
+                MoveType.Before,
+                i => i.MatchCallvirt(typeof(global::GameManager), nameof(global::GameManager.FreezeMoment))
+            );
+            c.Remove();
+            c.EmitDelegate<Func<global::GameManager, float, float, float, float, Action?, IEnumerator>>(HurtMoment);
+        } catch (Exception e) {
+            Logger.Error($"Could not change the routine of the hero's recoil from a hurt:\n{e}");
+        }
+    }
+
+    /// <summary>
+    /// The moment that a hurt of the local player stands the game still for, which the recoil waits out before the
+    /// player is thrown back: while others play the save with them, half as long as alone, about 0.1 s. It stands only
+    /// the game of the player who was hurt still, and leaves its creatures that much behind those of the others (the
+    /// lace went on its guard 0.22 s later in the user's game than in Luminary's at 22:22:56 of 12-03, 0.13 s of it by
+    /// the user's hurt, of a whole moment). With none at all, a hurt felt much worse (USER 12-04 "尝试一下把挨打停顿关了
+    /// 呢", then 12-05 "这个受击停顿完全取消掉不行，手感会差很多，建议减半"). The recoil gives it nothing to call at its
+    /// end. The times are halved where every moment that goes half as long gets them (see
+    /// <see cref="OnFreezeMomentTimes"/>).
+    /// </summary>
+    private IEnumerator HurtMoment(
+        global::GameManager gm,
+        float rampDownTime,
+        float waitTime,
+        float rampUpTime,
+        float targetSpeed,
+        Action? onFinish
+    ) {
+        if (!HasMembers) {
+            return gm.FreezeMoment(rampDownTime, waitTime, rampUpTime, targetSpeed, onFinish);
+        }
+
+        _halfMoment = true;
+        try {
+            return gm.FreezeMoment(rampDownTime, waitTime, rampUpTime, targetSpeed, onFinish);
+        } finally {
+            _halfMoment = false;
+        }
+    }
+
+    /// <summary>
+    /// Makes a hit of an attack on an object (<see cref="MakeDamagerHit"/>), and tells of a player's attack that
+    /// reached a creature (<see cref="CreatureHitEvent"/>).
+    /// </summary>
+    /// <param name="responder">The object that is hit.</param>
+    /// <param name="hit">The hit.</param>
+    /// <param name="damager">The attack that hits the object.</param>
+    /// <returns>How the object responded to the hit.</returns>
+    private IHitResponder.HitResponse OnDamagerHit(IHitResponder responder, HitInstance hit, DamageEnemies damager) {
+        var isRemote = RemoteAttackComponent.IsRemoteAttack(damager.gameObject);
+        var creature = responder is Component struck &&
+                       (hit.IsHeroDamage || LocalToolComponent.IsLocalTool(hit.Source) || isRemote) &&
+                       struck.TryGetComponent<HealthManager>(out var health)
+            ? health
+            : null;
+
+        var response = MakeDamagerHit(responder, hit, damager);
+
+        // Whatever took the hit, a block too. A copy of another player's attack counts as it reaches the creature,
+        // although the creature takes their hit as a replay of it rather than from the copy (see MakeDamagerHit)
+        if (creature != null && (isRemote || response.response != IHitResponder.Response.None)) {
+            CreatureHitEvent?.Invoke(creature, hit.Source);
+        }
+
+        return response;
+    }
+
+    /// <summary>
+    /// Lets the hit that a hook held back go the way of every hit of an attack (<see cref="OnDamagerHit"/>). While the
+    /// needle of the harpoon is hooked into a thing that takes hits, the thing keeps the last hit that came instead of
+    /// taking it, and takes it as the hook ends, straight and through no attack. So the hit stayed in the game of the
+    /// player who hooked it: a crust tree struck by the harpoon grew its spikes in that game alone (her log 15:11:16,
+    /// the needle and the dash on 'coral_crust_tree (8)' held and not sent, and the spikes up in her game only). A hit
+    /// of the partner replayed here while the local player hooks the same thing comes from no attack, and the game
+    /// takes it as before.
+    /// </summary>
+    private void OnHookEnd(Action<HarpoonHook> orig, HarpoonHook self) {
+        if (!self.TryGetComponent<HitResponse>(out var responder) || responder.hookQueuedHit.Source == null ||
+            !responder.hookQueuedHit.Source.TryGetComponent<DamageEnemies>(out var damager)) {
+            orig(self);
+            return;
+        }
+
+        // A held hit lands at full strength at least, as the game lands it
+        var held = responder.hookQueuedHit;
+        responder.hookQueuedHit = default;
+        orig(self);
+        held.MagnitudeMultiplier = Mathf.Max(held.MagnitudeMultiplier, 1f);
+        OnDamagerHit(responder, held, damager);
+    }
+
+    /// <summary>
+    /// Makes a hit of an attack on an object. In a checked two-player save, hits of the local player on shared objects
+    /// go to the partner, and copies of remote attacks don't hit those objects, because their players send their hits.
+    /// </summary>
+    /// <param name="responder">The object that is hit.</param>
+    /// <param name="hit">The hit.</param>
+    /// <param name="damager">The attack that hits the object.</param>
+    /// <returns>How the object responded to the hit.</returns>
+    private IHitResponder.HitResponse MakeDamagerHit(IHitResponder responder, HitInstance hit, DamageEnemies damager) {
+        // A thrown tool is set off by the attacks of the player who threw it only, in the game and here: the copies
+        // of the partner's attacks leave this player's tools alone, and this player's attacks leave the partner's.
+        // That holds in any game with other players, not only in a two-player save.
+        if (responder is Component struck && ToolCopies.IsForeignToolHit(struck.gameObject, damager.gameObject)) {
+            return IHitResponder.Response.None;
+        }
+
+        if (!HasMembers) {
+            return responder.Hit(hit);
+        }
+
+        // A person in a talk with a player is busy, and no blow moves them (see BusyPeople)
+        if (responder is Component taker and not HealthManager && BusyPeople.IsBusy(taker)) {
+            Logger.Info(
+                $"[Busy] A blow on '{ScenePath.Get(taker.transform)}' is let go of: they are in a talk with a player"
+            );
+            return IHitResponder.Response.None;
+        }
+
+        var isRemote = RemoteAttackComponent.IsRemoteAttack(damager.gameObject);
+
+        // A cocoon that a death leaves behind belongs to the player who died and to their save alone: breaking one
+        // hands that player back the money it holds and clears what their save keeps of it. Both games spawn one
+        // under the same name, so a hit that the partner sends over is found here as this game's own cocoon, and a
+        // copy of their attack swung beside it reaches it just as well. Neither may touch it. Hits of this game's own
+        // player still land, and stay here.
+        if (IsHeroCocoon(responder)) {
+            return isRemote ? IHitResponder.Response.None : responder.Hit(hit);
+        }
+
+        // An object of the room takes only the hits that really reached it: those of this game's player, and those of
+        // the partner as replays of their hits, which arrive through OnCoopHitUpdate. The copy of the partner's attack
+        // only shows the attack. It is drawn where this game has the partner, a little off from where they are, so it
+        // missed what they hit at the edge of their reach - and an object that counts a hit only while the player is
+        // near counted this game's player, who may be anywhere. The copy of a thrown pin or of claws that strikes a
+        // tink is turned away by the flight that the thrower's game sends once theirs was (see ToolCopies).
+        if (responder is Component component && IsRoomObject(component)) {
+            if (isRemote) {
+                return IHitResponder.Response.None;
+            }
+
+            // In a place that each player has to themselves, the local player's hits stay in this game
+            if (PersonalPlaces.Contains(component.gameObject)) {
+                return responder.Hit(hit);
+            }
+
+            // The local player's own hit: one that the game counts as the hero's, or one of the needle that a throw
+            // left in the room, which the game doesn't (USER 10-26: a lamp that the needle struck broke in the game of
+            // the player who threw it only). A creature that every game runs by itself also counts what the local
+            // player threw or set with a tool, as any creature does (see OwnCreatures).
+            var own = hit.IsHeroDamage || HeroHarpoon.IsLocalNeedlePart(damager.transform) ||
+                      (component is HealthManager ownHealth
+                          ? OwnCreatures.OwningHealth(ownHealth) != null
+                          : OwnCreatures.Has(component.gameObject)) &&
+                      LocalToolComponent.IsLocalTool(hit.Source);
+
+            // A blow on the health of a creature: the local player's goes to the others with what it took off, and one
+            // by no player is taken by one game for every game (see OnCreatureHit)
+            if (responder is HealthManager health) {
+                return own
+                    ? StrikeCreature(health, hit, "a hit", () => health.Hit(hit), by: $" {DescribeStriker(damager)}")
+                    : health.Hit(hit);
+            }
+
+            // A tink that tells a state machine of the room of being struck is no longer the hitter's alone: the bell
+            // that it knocks away fell on in the other game
+            if (component is TinkEffect tink && own &&
+                TinkFsmField?.GetValue(tink) is PlayMakerFSM told && told != null) {
+                return HitRoomTink(tink, told, hit);
+            }
+
+            if (IsPersonal(component.GetType())) {
+                return own ? HitAsLocal(responder, hit) : responder.Hit(hit);
+            }
+
+            // The update is made before the hit, since a hit can break the object and move its parts. An object that
+            // lets the attack go on through it says it was not hit, and it still answered when one of its state
+            // machines moved on to another state. A thing that a creature threw goes after the player who struck it.
+            // While both are made, a piece of the world asks about this player alone (see Blow.IsLocalPlayers).
+            using var blow = own ? Blow.Make(CreatureStruck(component)) : null;
+            using var kept = own ? _netClient.UpdateManager.KeepPlace() : null;
+            var update = own ? CreateUpdate(component, hit) : null;
+            GameObject? before = null;
+            var turned = update != null ? TurnThrownToLocalPlayer(component.gameObject, out before) : null;
+            var response = default(IHitResponder.HitResponse);
+            int[] dice = [];
+            var hitName = update != null ? NextHitName() : null;
+            var seeds = update != null ? new NamedSeeds() : null;
+
+            // Something that breaks, struck itself or through a part that passes its hits on to it, answers a hit in
+            // the moment after another one without counting it. Only one that counted here goes, or one that moved a
+            // state machine on, which says that the thing didn't count it, and the partner's game doesn't either (see
+            // LetReplaysPastHitPause). A lantern that swings on every hit sent both hits of one slash, and the other
+            // game counted both and broke it a hit early (USER 11-13, "我打碎了一个，她那边没碎")
+            var breakable = responder as Breakable ?? (responder as HitResponse)?.passHitToBreakable ??
+                (responder as HitRigidbody2D)?.passHitToBreakable;
+            var wasBroken = breakable != null && breakable.isBroken;
+            var hitsLeft = breakable != null ? breakable.hitsLeft : 0;
+            var hero = own ? HeroController.SilentInstance : null;
+            var striker = hero != null ? hero.gameObject : null;
+            var answered = AnswersAttack(
+                () => dice = SharedDice.Record(
+                    () => response = HitRoomObject(() => responder.Hit(hit), component, striker)
+                ),
+                hitName, seeds
+            ) || response.response != IHitResponder.Response.None &&
+                (breakable == null || wasBroken || breakable.isBroken || breakable.hitsLeft != hitsLeft);
+            NoteCounter(component.gameObject);
+            if (update != null && answered && _netClient.IsConnected) {
+                update.Uncounted = breakable != null && breakable.isBroken == wasBroken &&
+                    breakable.hitsLeft == hitsLeft;
+                update.Hit = AppendRolls(update.Hit, dice, hitName ?? "", seeds);
+                SendBlow(update, blow!, kept!);
+                NoteTraffic(
+                    update.Scene, update.Path,
+                    $"sent a hit on {update.Responder} {DescribeStriker(damager)}" +
+                    $"{(update.Uncounted ? ", which its breakable did not count" : "")} ({DescribeMoves(component)})"
+                );
+            } else if (update != null && !answered) {
+                NoteTraffic(
+                    update.Scene, update.Path,
+                    $"hit its {update.Responder} {DescribeStriker(damager)}, which did not answer: not sent " +
+                    $"({DescribeMoves(component)})"
+                );
+                TurnThrownBack(turned, before);
+            }
+
+            return response;
+        }
+
+        // Nor one that each player has to themselves, like a fly to bounce off: the partner's is in their game, and
+        // nothing of what they do to it shows here
+        if (isRemote && responder is Component personal && PersonalPlaces.Contains(personal.gameObject)) {
+            return IHitResponder.Response.None;
+        }
+
+        SayWhatWasHit(responder, hit, isRemote);
+
+        // Anything else takes the hit as usual, and a copy of the partner's attack pays this game's player nothing
+        var outer = _isMakingRemoteHit;
+        _isMakingRemoteHit = isRemote;
+        try {
+            return responder.Hit(hit);
+        } finally {
+            _isMakingRemoteHit = outer;
+        }
+    }
+
+    /// <summary>
+    /// A blow of a player on an object of the room. A creature that every game runs by itself answers it at whoever
+    /// struck, in every game, as each plays what the blow sets off (see CoopSave.OwnBlows), as a creature that this
+    /// game runs answers a wound (GamePatcher.AnswerWound). The dancer that the user stunned as it went after Luminary
+    /// looked at her figure in its stun in the user's game, and at the user in hers (the user's log of 11-29,
+    /// 21:26:03.593; USER "被打晕的时候顺带发来打晕boss的那个人那时候的位置，然后根据这个位置晕或者死掉或者被吓到").
+    ///
+    /// As another player's blow comes, what it looks at that player for as it answers, its turn to them above all,
+    /// looks on the side of it that they were on in their game (see OwnCreatures.OnTheSideTold): the creatures of two
+    /// games stand a little apart, up to a needle's reach, and the player's figure comes a moment later here, so that
+    /// they can stand on its other side here, and it fell the other way (USER 12-01 "但是11-20号那次不一致不是因为boss没有正确的朝着玩家命中它时
+    /// 候的方向倒吗").
+    /// </summary>
+    /// <param name="strike">The blow on what it struck.</param>
+    /// <param name="struck">The object of the room.</param>
+    /// <param name="striker">Who struck: this game's player, the figure of another, or null.</param>
+    /// <param name="beside">For a blow of another player on a creature that every game runs by itself, where they stood
+    /// from it in their game, else null.</param>
+    private static IHitResponder.HitResponse HitRoomObject(
+        Func<IHitResponder.HitResponse> strike,
+        Component struck,
+        GameObject? striker,
+        Vector2? beside = null
+    ) {
+        if (beside is { } told && striker != null && OwnCreatures.Owning(struck.gameObject) is { } creature) {
+            OwnCreatures.SeeTargetThere(
+                creature,
+                OwnCreatures.OnTheSideTold(creature.transform.position, striker.transform.position, told)
+            );
+            try {
+                return HitRoomObject(strike, struck, striker);
+            } finally {
+                OwnCreatures.SeeTargetHere();
+            }
+        }
+
+        if (striker == null || !OwnCreatures.RunsHere(struck.gameObject) &&
+            !OwnCreatures.FollowsSceneHost(struck.gameObject)) {
+            return strike();
+        }
+
+        var response = default(IHitResponder.HitResponse);
+        GamePatcher.AnswerWound(struck.gameObject, striker, () => response = strike());
+        return response;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself take a blow of another player as the wound that it was in their
+    /// game, which says that the creature did not block it there (see CoopHitUpdate.Blocked): the game's own wound,
+    /// without the check of the creature's guard here, which the scene host's game raises a moment before the others
+    /// do: a blow that wounded in theirs glanced off it here, and the health of the two games went apart. Nor of its
+    /// guard against the nail here, which a state machine that each game runs by itself for its own player raises by
+    /// where that player stands, like the guard of the keeper of the roaches against blows from below (see
+    /// CoopHitUpdate.Immune): it kept off the blows of the other player standing over it as this game's stood below it.
+    /// It takes off the creature what it took there (see CoopHits.Losses). One that died here already takes none, as the
+    /// game has it (HealthManager.Hit).
+    /// </summary>
+    private static IHitResponder.HitResponse TakeAsWound(HealthManager creature, HitInstance hit) {
+        if (creature.isDead) {
+            return IHitResponder.Response.None;
+        }
+
+        // One that kills nothing took no more there than it could (see TakeBlowsLoss)
+        hit.NonLethal &= !GoesAlike(creature);
+        var guarded = creature.immuneToNailAttacks;
+        if (guarded) {
+            creature.SetImmuneToNailAttacks(false);
+        }
+
+        ReplayFoundNoHealth = creature.hp <= 0;
+        try {
+            creature.TakeDamage(hit);
+        } finally {
+            ReplayFoundNoHealth = false;
+            if (guarded) {
+                creature.SetImmuneToNailAttacks(true);
+            }
+        }
+
+        return IHitResponder.Response.DamageEnemy;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself take nothing of a blow of another player that it kept off itself
+    /// in their game by its guard against the nail (see CoopHitUpdate.Immune), as the game has a creature take nothing
+    /// of a blow that it is guarded against (HealthManager.TakeDamage), whatever its guard here against the nail of
+    /// this game's player is. One that died here already takes none, as the game has it (HealthManager.Hit).
+    /// </summary>
+    private static IHitResponder.HitResponse TakeAsImmune(HealthManager creature) {
+        return creature.isDead ? IHitResponder.Response.None : IHitResponder.Response.DamageEnemy;
+    }
+
+    /// <summary>
+    /// Whether a creature keeps a blow of the nail off itself as it comes by its guard against the nail
+    /// (HealthManager.IsImmuneTo), which a state machine that each game runs by itself for its own player can raise by
+    /// where that player stands, like the guard of the keeper of the roaches against blows from below (see
+    /// CoopHitUpdate.Immune). It is read before the blow, which can raise or drop the guard as it goes. The creature's
+    /// other guards, against explosions, acid and the like, are the same in every game, which keeps such a blow off
+    /// as the game does (review of 1471a50).
+    /// </summary>
+    private static bool NailGuarded(HealthManager creature, HitInstance hit) {
+        return hit.AttackType == AttackTypes.Nail && creature.immuneToNailAttacks;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself give way to a blow of another player that extracts from it, as it
+    /// did in their game, drawn to their character here, which their game plays to its end and tells (see
+    /// CoopSave.OwnExtracts). The game's own way with such a blow would draw it to this game's player, and set this
+    /// game's hero to extracting it if it was in the middle of an extraction of its own. One that died here already,
+    /// or a blow of a player whose character is not here, does nothing.
+    /// </summary>
+    private static IHitResponder.HitResponse TakeAsExtract(
+        HealthManager creature,
+        GameObject? striker,
+        ushort player,
+        uint strike
+    ) {
+        if (creature.isDead || striker == null) {
+            return IHitResponder.Response.None;
+        }
+
+        TakesOthersExtract?.Invoke(creature, striker, player, strike);
+        return IHitResponder.Response.DamageEnemy;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself take damage without a hit that the game dealt by itself after a
+    /// blow of another player, as it took it in their game (see CoopHits.LagHits), or a tick of what they left on it
+    /// (see CoopHits.OwnTags). One that died here already takes none.
+    /// </summary>
+    private static IHitResponder.HitResponse TakeAsExtraDamage(HealthManager creature, HitInstance hit, string tag) {
+        if (creature.isDead) {
+            return IHitResponder.Response.None;
+        }
+
+        ReplayFoundNoHealth = creature.hp <= 0;
+        try {
+            if (tag.Length == 0 || !PlayTick(creature, tag)) {
+                creature.ApplyExtraDamage(hit);
+            }
+        } finally {
+            ReplayFoundNoHealth = false;
+        }
+
+        return IHitResponder.Response.DamageEnemy;
+    }
+
+    /// <summary>
+    /// Has a creature that every game runs by itself block a blow of another player as it blocked it in their game: the
+    /// game's own block, without the check of its guard here (see CoopHitUpdate.Blocked). The scene host's game takes
+    /// it from the game of the player who struck, and every other game from the scene host's (see SendBlow). The
+    /// state machines hear of it as they do of a block; what they do at it, like the turn of the knight's bow into the
+    /// fight, is the scene host's, and comes to the others with its steps as well. A strike back that the block took
+    /// the creature into in the game of the player who struck the scene host's game was told of before, and plays
+    /// already (see CoopSave.OwnStrikeBacks). One that died here already blocks none, as the game has it
+    /// (HealthManager.Hit).
+    /// </summary>
+    private static IHitResponder.HitResponse TakeAsBlock(HealthManager creature, HitInstance hit) {
+        if (creature.isDead) {
+            return IHitResponder.Response.None;
+        }
+
+        creature.Invincible(hit);
+        return IHitResponder.Response.Invincible;
+    }
+
+    /// <summary>
+    /// Hook for the component that tells the state machines of an object of something coming into it (see
+    /// <see cref="TouchReceiverTypes"/>). The local player's attack touching an object of the room goes to
+    /// <see cref="OnLocalAttackTouch"/>, and the copy of the partner's attack touches nothing there. The local
+    /// player's body touching a thing that a creature threw goes to <see cref="OnLocalTouchOfThrown"/>.
+    /// </summary>
+    private void OnTouchEnter(
+        Action<PlayMakerTriggerEnter2D, Collider2D> orig,
+        PlayMakerTriggerEnter2D self,
+        Collider2D other
+    ) {
+        if (ThrownThings.Count > 0 && IsBodyTouchOnThrown(self, other, out var thrown)) {
+            OnLocalTouchOfThrown(thrown, self, other, TouchCall(orig, self, other));
+        } else if (!IsPlayerAttackOnRoomObject(self, other, out var isLocal)) {
+            orig(self, other);
+        } else if (isLocal) {
+            OnLocalAttackTouch(self, other, TouchCall(orig, self, other));
+        }
+    }
+
+    /// <summary>
+    /// Hook for the component that tells the state machines of an object of something staying in it, like
+    /// <see cref="OnTouchEnter"/>.
+    /// </summary>
+    private void OnTouchStay(
+        Action<PlayMakerTriggerStay2D, Collider2D> orig,
+        PlayMakerTriggerStay2D self,
+        Collider2D other
+    ) {
+        if (ThrownThings.Count > 0 && IsBodyTouchOnThrown(self, other, out var thrown)) {
+            OnLocalTouchOfThrown(thrown, self, other, TouchCall(orig, self, other));
+        } else if (!IsPlayerAttackOnRoomObject(self, other, out var isLocal)) {
+            orig(self, other);
+        } else if (isLocal) {
+            OnLocalAttackTouch(self, other, TouchCall(orig, self, other));
+        }
+    }
+
+    /// <summary>
+    /// Hook for the component that tells the state machines of an object of something leaving it, like
+    /// <see cref="OnTouchEnter"/>.
+    /// </summary>
+    private void OnTouchExit(
+        Action<PlayMakerTriggerExit2D, Collider2D> orig,
+        PlayMakerTriggerExit2D self,
+        Collider2D other
+    ) {
+        if (ThrownThings.Count > 0 && IsBodyTouchOnThrown(self, other, out var thrown)) {
+            OnLocalTouchOfThrown(thrown, self, other, TouchCall(orig, self, other));
+        } else if (!IsPlayerAttackOnRoomObject(self, other, out var isLocal)) {
+            orig(self, other);
+        } else if (isLocal) {
+            OnLocalAttackTouch(self, other, TouchCall(orig, self, other));
+        }
+    }
+
+    /// <summary>
+    /// Hook for the game's own component that tells actions of something staying in an object, like
+    /// <see cref="OnTouchEnter"/>.
+    /// </summary>
+    private void OnCustomTouchStay(
+        Action<CustomPlayMakerTriggerStay2D, Collider2D> orig,
+        CustomPlayMakerTriggerStay2D self,
+        Collider2D other
+    ) {
+        if (ThrownThings.Count > 0 && IsBodyTouchOnThrown(self, other, out var thrown)) {
+            OnLocalTouchOfThrown(thrown, self, other, TouchCall(orig, self, other));
+        } else if (!IsPlayerAttackOnRoomObject(self, other, out var isLocal)) {
+            orig(self, other);
+        } else if (isLocal) {
+            OnLocalAttackTouch(self, other, TouchCall(orig, self, other));
+        }
+    }
+
+    /// <summary>
+    /// Hooks for the component through which actions that listen for touches by layer or tag hear of something coming
+    /// into their object, staying in it and leaving it, like <see cref="OnTouchEnter"/>.
+    /// </summary>
+    private void OnProxyTouchEnter(
+        Action<PlayMakerUnity2DProxy, Collider2D> orig,
+        PlayMakerUnity2DProxy self,
+        Collider2D other
+    ) {
+        OnProxyTouch(orig, self, other, ProxyEnter);
+    }
+
+    private void OnProxyTouchStay(
+        Action<PlayMakerUnity2DProxy, Collider2D> orig,
+        PlayMakerUnity2DProxy self,
+        Collider2D other
+    ) {
+        OnProxyTouch(orig, self, other, ProxyStay);
+    }
+
+    private void OnProxyTouchExit(
+        Action<PlayMakerUnity2DProxy, Collider2D> orig,
+        PlayMakerUnity2DProxy self,
+        Collider2D other
+    ) {
+        OnProxyTouch(orig, self, other, ProxyExit);
+    }
+
+    /// <summary>
+    /// A touch through <see cref="PlayMakerUnity2DProxy"/>, which goes like the others (see <see cref="OnTouchEnter"/>)
+    /// on a thing that a creature threw, and on an object of the room that listens through it for an attack: a lever, a
+    /// handle or a door that a strike opens, a snowflake or a chain that a needle breaks, a chest that a strike opens.
+    /// The local player's strike on such an object was never sent, and in each game the copy of the partner's swing set
+    /// it off by itself, wherever that copy happened to reach. An object that listens through it for whatever comes in,
+    /// like a place that rains on whoever stands in it, is about whoever is there, and is left as it was (see
+    /// <see cref="ListensForAttack"/>).
+    /// </summary>
+    private void OnProxyTouch(
+        Action<PlayMakerUnity2DProxy, Collider2D> orig,
+        PlayMakerUnity2DProxy self,
+        Collider2D other,
+        string callback
+    ) {
+        // Every object with the proxy is told of everything that stays in it, every frame, so the cheap checks come
+        // first, also those that a game without a partner stops at, and whether the object is one of the room last
+        if (ThrownThings.Count > 0 && IsBodyTouchOnThrown(self, other, out var thrown)) {
+            OnLocalTouchOfThrown(thrown, self, other, TouchCall(orig, self, other), callback);
+        } else if (other.gameObject.layer != (int) PhysLayers.HERO_ATTACK || Blow.IsReplayed || !HasMembers ||
+                   !ThrownThings.TryGetMark(self.gameObject, out _) && !ListensForAttack(self, other, callback) ||
+                   !IsPlayerAttackOnRoomObject(self, other, out var isLocal)) {
+            orig(self, other);
+        } else if (isLocal) {
+            OnLocalAttackTouch(self, other, TouchCall(orig, self, other), callback);
+        }
+    }
+
+    /// <summary>
+    /// Whether one of the actions that listen through a proxy for the kind of touch that it is told of waits for an
+    /// attack, and takes this one: one that singles attacks out by their tag, like a lever waiting for a nail, or by
+    /// the layer of attacks. One that takes whatever comes in, with neither, is about who or what is there.
+    /// </summary>
+    /// <param name="proxy">The proxy.</param>
+    /// <param name="attack">The attack touching its object.</param>
+    /// <param name="callback">Which of the touches it is told of.</param>
+    private static bool ListensForAttack(PlayMakerUnity2DProxy proxy, Collider2D attack, string callback) {
+        Delegate? listeners = callback switch {
+            ProxyStay => proxy.OnTriggerStay2dDelegates,
+            ProxyExit => proxy.OnTriggerExit2dDelegates,
+            _ => proxy.OnTriggerEnter2dDelegates
+        };
+        if (listeners == null) {
+            return false;
+        }
+
+        // A proxy's list is made anew whenever an action begins or stops listening, so each is taken apart once
+        foreach (var listener in ListenerLists.GetValue(listeners, list => list.GetInvocationList())) {
+            if (listener.Target is FsmStateAction action && WaitsForAttack(action, attack)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The listeners in each list of a proxy, by the list.
+    /// </summary>
+    private static readonly ConditionalWeakTable<Delegate, Delegate[]> ListenerLists = new();
+
+    /// <summary>
+    /// Whether an action that listens through a proxy takes the given attack, as its own check does: what comes in has
+    /// its tag and its layer, each where it gives one (Trigger2dEventLayer and its kind). And whether it singles the
+    /// attack out as one doing so, by a tag that only attacks have or by the layer of attacks.
+    /// </summary>
+    private static bool WaitsForAttack(FsmStateAction action, Collider2D attack) {
+        FsmString tag;
+        FsmInt layer;
+        switch (action) {
+            case Trigger2dEventLayer listener:
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            case Trigger2dEventLayerIfBool listener:
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            case Trigger2dEventLayerNoTriggers listener:
+                // It takes nothing that is a trigger itself, which attacks are
+                if (attack.isTrigger) {
+                    return false;
+                }
+
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            case Trigger2dEventToParent listener:
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            case SendTrigger2DEvent listener:
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            case SendTrigger2DEventByName listener:
+                (tag, layer) = (listener.collideTag, listener.collideLayer);
+                break;
+            default:
+                return false;
+        }
+
+        var byTag = tag is { IsNone: false } && !string.IsNullOrEmpty(tag.Value);
+        var byLayer = layer is { IsNone: false };
+
+        // "Untagged" is the tag of whatever has none, attacks or not
+        var singlesOut = byTag && tag!.Value != "Untagged" ||
+                         byLayer && layer!.Value == (int) PhysLayers.HERO_ATTACK;
+        return singlesOut && (!byLayer || attack.gameObject.layer == layer!.Value) &&
+               (!byTag || attack.gameObject.tag == tag!.Value);
+    }
+
+    /// <summary>
+    /// A touch told to the component as it would be, as an action. Made apart from the hooks of touches, whose
+    /// parameters a lambda in them made into a closure on every touch of the game.
+    /// </summary>
+    private static Action TouchCall<T>(Action<T, Collider2D> orig, T self, Collider2D other) {
+        return () => orig(self, other);
+    }
+
+    /// <summary>
+    /// Gets the method through which Unity tells a component of a touch.
+    /// </summary>
+    private static MethodInfo? GetTouchMethod(Type type, string name) {
+        return type.GetMethod(name, InstanceFlags, null, [typeof(Collider2D)], null);
+    }
+
+    /// <summary>
+    /// Whether something touching an object is an attack of one of the players and the object one of the room, in a
+    /// checked two-player save, and if so whether the attack is the local player's. Every touch in the game comes
+    /// through here, so the cheap checks come first. A replayed touch goes straight through.
+    /// </summary>
+    /// <param name="receiver">The component that tells the object of the touch.</param>
+    /// <param name="other">What touches the object.</param>
+    /// <param name="isLocal">Whether it is an attack of the local player rather than a copy of the partner's.</param>
+    private bool IsPlayerAttackOnRoomObject(Component receiver, Collider2D other, out bool isLocal) {
+        isLocal = false;
+        if (Blow.IsReplayed || other.gameObject.layer != (int) PhysLayers.HERO_ATTACK || !HasMembers) {
+            return false;
+        }
+
+        // In a place that each player has to themselves, the local player's touches stay in this game
+        var isRemote = RemoteAttackComponent.IsRemoteAttack(other.gameObject);
+        isLocal = !isRemote && IsLocalAttack(other);
+        return (isRemote || isLocal && !PersonalPlaces.Contains(receiver.gameObject)) && IsRoomObject(receiver);
+    }
+
+    /// <summary>
+    /// Handles the local player's attack touching an object of the room. A touch that the object answered goes to the
+    /// partner, whose game replays it.
+    /// </summary>
+    /// <param name="receiver">The component that tells the object of the touch.</param>
+    /// <param name="attack">The attack.</param>
+    /// <param name="touch">Tells the object of the touch.</param>
+    /// <param name="callback">For a receiver that hears more than one kind of touch, which it was.</param>
+    private void OnLocalAttackTouch(Component receiver, Collider2D attack, Action touch, string? callback = null) {
+        // The update is made before the touch, since a touch can break the object and move its parts. A thing that a
+        // creature threw goes after the player who touched it. While both are made, a piece of the world asks about
+        // this player alone (see Blow.IsLocalPlayers).
+        using var blow = Blow.Make(CreatureStruck(receiver));
+        using var kept = _netClient.UpdateManager.KeepPlace();
+        var update = HasMembers ? CreateTouchUpdate(receiver, attack, callback: callback) : null;
+        GameObject? before = null;
+        var turned = update != null ? TurnThrownToLocalPlayer(receiver.gameObject, out before) : null;
+        int[] dice = [];
+        var hitName = update != null ? NextHitName() : null;
+        var seeds = update != null ? new NamedSeeds() : null;
+        if (!AnswersAttack(() => dice = SharedDice.Record(touch), hitName, seeds)) {
+            TurnThrownBack(turned, before);
+        } else if (update != null && _netClient.IsConnected) {
+            update.Hit = AppendRolls(update.Hit, dice, hitName ?? "", seeds);
+            SendBlow(update, blow, kept);
+            NoteTraffic(
+                update.Scene, update.Path,
+                $"sent a touch through {update.Responder} {DescribeStriker(attack)} ({DescribeMoves(receiver)})"
+            );
+        }
+    }
+
+    /// <summary>
+    /// Whether an attack is the local player's own: a part of their character, a thing of a tool they threw or set, the
+    /// needle that a throw of theirs left in the room, or an attack that a skill of theirs left in the world. The game
+    /// knows the last by the attack itself, which says that the player is its source, and that is also what makes a hit
+    /// of it the player's (see <see cref="HitInstance.IsHeroDamage"/>).
+    /// </summary>
+    internal static bool IsLocalAttack(Collider2D attack) {
+        var hero = HeroController.SilentInstance;
+        if (hero != null && attack.transform.IsChildOf(hero.transform) ||
+            LocalToolComponent.IsLocalTool(attack.gameObject) || HeroHarpoon.IsLocalNeedlePart(attack.transform)) {
+            return true;
+        }
+
+        var damager = attack.GetComponentInParent<DamageEnemies>();
+        return damager != null && (damager.isHeroDamage || damager.sourceIsHero);
+    }
+
+    /// <summary>
+    /// Hook for a state machine changing state, which writes down the state it was in the first time it changes
+    /// during a hit or touch of the local player's attack (see <see cref="AnswersAttack"/>).
+    /// </summary>
+    private void OnSwitchState(Action<Fsm, FsmState> orig, Fsm self, FsmState toState) {
+        if (_watchingStates && !_statesBefore.ContainsKey(self)) {
+            _statesBefore[self] = self.ActiveState;
+            _countsBefore[self] = ReadCounts(self);
+        }
+
+        // A step of the way that the partner's sign took it there, or that the local player's sign takes it, which
+        // goes to the others (see WalkSignHere and WalkOwnSign)
+        var step = StepSignWalk(self, toState);
+        var way = NoteSignStep(self, toState);
+        orig(self, toState);
+        UnnoteSignStep(way, toState);
+        UnstepSignWalk(step, self, toState);
+    }
+
+    /// <summary>
+    /// Makes a hit or touch on an object of the room, and says whether the object answered it: whether a state machine
+    /// that changed state on it ended up in another state than before. An object that looks at an attack and turns it
+    /// down goes straight back to where it was, like a rock struck from too far off or a wall struck from its wrong
+    /// side. Such an attack of the local player is not sent: replayed, it would be looked at again, and a check that
+    /// goes by something of the partner's game, like where their player stands, could let it through. A replay of the
+    /// partner's that is not answered is written down (see <see cref="NoteReplayed"/>).
+    /// </summary>
+    /// <param name="attack">Makes the hit or touch.</param>
+    /// <param name="hitName">The name of a hit or touch that goes between the games, which what it set going rolls
+    /// under from then on (see <see cref="RollByHitName"/>), or null for none.</param>
+    /// <param name="seeds">For a hit or touch of the local player's that goes to the others: where the seeds rolled
+    /// here for what it set going go, to go with it. Null for a replay, whose seeds came with it.</param>
+    private bool AnswersAttack(Action attack, string? hitName = null, NamedSeeds? seeds = null) {
+        _statesBefore.Clear();
+        _countsBefore.Clear();
+        _lastMoves.Clear();
+        _watchingStates = true;
+        try {
+            attack();
+        } finally {
+            _watchingStates = false;
+        }
+
+        var answered = false;
+        foreach (var pair in _statesBefore) {
+            var counts = _countsBefore.TryGetValue(pair.Key, out var before) ? before : null;
+            if (pair.Key.ActiveState == pair.Value) {
+                // Back where it was, which turns the attack down. Written down all the same if it counted on the way.
+                if (counts != null && CountsChanged(pair.Key, counts)) {
+                    _lastMoves.Add((pair.Key, pair.Value, counts));
+                }
+
+                continue;
+            }
+
+            answered = true;
+            _lastMoves.Add((pair.Key, pair.Value, counts));
+            if (hitName != null && pair.Key.FsmComponent is { } machine && machine != null && IsRoomObject(machine)) {
+                RollByHitName(machine.gameObject, hitName, seeds);
+            }
+        }
+
+        _statesBefore.Clear();
+        _countsBefore.Clear();
+        return answered;
+    }
+
+    /// <summary>
+    /// Whether any of the numbers of a state machine differ from the given ones (see <see cref="ReadCounts"/>).
+    /// </summary>
+    private static bool CountsChanged(Fsm fsm, int[] counts) {
+        var variables = fsm.Variables.IntVariables;
+        for (var i = 0; i < counts.Length && i < variables.Length; i++) {
+            if (variables[i].Value != counts[i]) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Which attack of the local player struck and where it was, and where the player stood, for the notes of what went
+    /// between the games. A hit that a thing took from far off shows by these (USER 10-30: a wall counted a hit while
+    /// both players fought on another part of its room, 80 away; a thrown tool of the partner's had flown that far).
+    /// </summary>
+    private static string DescribeStriker(Component attack) {
+        var hero = HeroController.SilentInstance;
+        return $"by '{attack.name}' at {FormatPlace(attack.transform.position)}" +
+               (hero != null ? $", this player at {FormatPlace(hero.transform.position)}" : "");
+    }
+
+    /// <summary>
+    /// A place in a room as text, to a tenth.
+    /// </summary>
+    private static string FormatPlace(Vector3 position) {
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        return $"({position.x.ToString("0.0", culture)}, {position.y.ToString("0.0", culture)})";
+    }
+
+    /// <summary>
+    /// The numbers that a state machine keeps, in the order of its variables.
+    /// </summary>
+    private static int[] ReadCounts(Fsm fsm) {
+        var variables = fsm.Variables.IntVariables;
+        if (variables.Length == 0) {
+            return [];
+        }
+
+        var counts = new int[variables.Length];
+        for (var i = 0; i < variables.Length; i++) {
+            counts[i] = variables[i].Value;
+        }
+
+        return counts;
+    }
+
+    /// <summary>
+    /// What the last hit or touch made through <see cref="AnswersAttack"/> did, for the notes of what went between the
+    /// games: each state machine that it moved on, or whose numbers it changed, from which state to which, with the
+    /// numbers that it changed, like "breakable_wall_v2 Idle -> Hit, Hits 4 -> 3". For one that did neither, the states
+    /// that the state machines of the object stayed in. A wall that the two games count apart shows by these which hit
+    /// counted in one game only.
+    /// </summary>
+    /// <param name="target">The object that was hit or touched.</param>
+    private string DescribeMoves(Component target) {
+        var text = new System.Text.StringBuilder();
+        foreach (var (fsm, from, counts) in _lastMoves) {
+            text.Append(text.Length > 0 ? "; " : "").Append(fsm.Name).Append(' ').Append(from?.Name ?? "(none)")
+                .Append(" -> ").Append(fsm.ActiveStateName);
+            var variables = fsm.Variables.IntVariables;
+            for (var i = 0; counts != null && i < counts.Length && i < variables.Length; i++) {
+                if (variables[i].Value != counts[i]) {
+                    text.Append(", ").Append(variables[i].Name).Append(' ').Append(counts[i]).Append(" -> ")
+                        .Append(variables[i].Value);
+                }
+            }
+        }
+
+        if (text.Length > 0 || target == null) {
+            return text.ToString();
+        }
+
+        foreach (var machine in target.GetComponents<PlayMakerFSM>()) {
+            text.Append(text.Length > 0 ? ", " : "no state machine moved: ").Append(machine.FsmName).Append(" in '")
+                .Append(machine.ActiveStateName).Append('\'');
+        }
+
+        return text.Length > 0 ? text.ToString() : "no state machine moved";
+    }
+
+    /// <summary>
+    /// What the names start with that the state machines of the room roll under after a hit or touch of a player's
+    /// (see <see cref="RollByHitName"/>), in any game.
+    /// </summary>
+    private const string HitNameStart = "hit.";
+
+    /// <summary>
+    /// What the names of the hits and touches of this game's player start with, so that the names of two games never
+    /// meet.
+    /// </summary>
+    private static readonly string HitNamePrefix = HitNameStart + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+    /// <summary>
+    /// The number of the last name that a hit or touch of this game's player was given.
+    /// </summary>
+    private static int _lastHitName;
+
+    /// <summary>
+    /// The name of the next hit or touch of this game's player that goes between the games.
+    /// </summary>
+    private static string NextHitName() {
+        return $"{HitNamePrefix}.{++_lastHitName}";
+    }
+
+    /// <summary>
+    /// Has an object of the room whose state machine a hit or touch of a player took to another state roll under a
+    /// name made from the hit's from then on: in the game of the player who struck, and in the partner's as it replays
+    /// the hit. The dice of the moment only cover what rolls as the hit lands. What the object rolled later, after a
+    /// wait, and what the parts it told rolled (see ToldParts.PassOn), each game rolled by itself: a crystal broken by
+    /// a strike grew back after a pause of its own in each, and the spikes that a wire cut by a strike told to come up
+    /// paused by their own dice (review of the hazards, 10-13). One that rolls under a name for something else, like
+    /// the round of a machine that the scene host paces or a trap that went off, keeps that one; one that an earlier
+    /// hit named takes the new name, and so does one that rolls under the visit of its room from its start (see
+    /// CoopSave.RoomVisits), whose rolls before the hit each game may have made more or fewer of.
+    /// </summary>
+    /// <param name="gameObject">The object.</param>
+    /// <param name="hitName">The name of the hit or touch.</param>
+    /// <param name="seeds">For a hit or touch of the local player's: where the seeds rolled here for the object go,
+    /// to go with it (see SharedDice.RollByName). Null for a replay.</param>
+    private static void RollByHitName(GameObject gameObject, string hitName, NamedSeeds? seeds) {
+        if (ThrownThings.Count > 0 && ThrownThings.IsThrown(gameObject) ||
+            SharedDice.NameOf(gameObject) is { } name && !name.StartsWith(HitNameStart, StringComparison.Ordinal) &&
+            !name.StartsWith(OwnCreatures.RoomNameStart, StringComparison.Ordinal)) {
+            return;
+        }
+
+        SharedDice.RollByName(gameObject, hitName + HitPathStart + ScenePath.Get(gameObject.transform), seeds);
+    }
+
+    /// <summary>
+    /// What stands between the name of a hit or touch and the path of an object it named.
+    /// </summary>
+    private const char HitPathStart = '|';
+
+    /// <summary>
+    /// Adds to the end of what an update of a hit or touch on an object of the room carries what it rolled: the dice
+    /// of the moment, the name that what it set going rolls under from then on, and the seeds rolled for each thing it
+    /// named.
+    /// </summary>
+    private static byte[] AppendRolls(byte[] data, int[] dice, string hitName, NamedSeeds? seeds) {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write(data);
+        SharedDice.Write(writer, dice);
+        writer.Write(hitName);
+        if (hitName.Length > 0) {
+            (seeds ?? NamedSeeds.None).Write(writer, hitName + HitPathStart);
+        }
+
+        writer.Flush();
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// Reads the name that what a hit or touch set going rolls under, after its dice, or null if there is none, and has
+    /// the seeds that came with it wait for their names here.
+    /// </summary>
+    private static string? ReadHitName(BinaryReader reader) {
+        var stream = reader.BaseStream;
+        if (stream.Length - stream.Position == 0 || reader.ReadString() is not { Length: > 0 } name) {
+            return null;
+        }
+
+        NamedSeeds.Read(reader, name + HitPathStart);
+        return name;
+    }
+
+    /// <summary>
+    /// When each thing that is neither an enemy nor one of the replayed kinds may next say that it was hit, by its
+    /// name, so that swinging at grass cannot fill the log.
+    /// </summary>
+    private static readonly Dictionary<string, float> NextHitLogTime = new();
+
+    /// <summary>
+    /// The shortest time between two lines about hitting the same thing, in seconds.
+    /// </summary>
+    private const float HitLogInterval = 1f;
+
+    /// <summary>
+    /// Writes down a hit on something that is none of the kinds whose hits are carried over.
+    ///
+    /// For the things that can be hit alone and cannot be hit together. Such an object is not turned away anywhere
+    /// here and the hit is handed straight to it, so if it never reacts, either the hit never reached this at all -
+    /// and the swing is being stopped somewhere before it - or it reached it and the object refused it for a reason
+    /// of its own. Those are very different faults and nothing currently tells them apart.
+    /// </summary>
+    /// <param name="responder">What is being hit.</param>
+    /// <param name="hit">The hit.</param>
+    /// <param name="isRemote">Whether this is a copy of the partner's swing.</param>
+    private static void SayWhatWasHit(IHitResponder responder, HitInstance hit, bool isRemote) {
+        if (responder is not Component component) {
+            return;
+        }
+
+        var name = component.gameObject.name;
+        if (NextHitLogTime.TryGetValue(name, out var next) && Time.unscaledTime < next) {
+            return;
+        }
+
+        NextHitLogTime[name] = Time.unscaledTime + HitLogInterval;
+
+        Logger.Info(
+            $"A hit reached '{name}' ({component.GetType().Name}) for {hit.DamageDealt} damage, " +
+            $"{(isRemote ? "from a copy of the partner's swing" : "from this player")}"
+        );
+    }
+
+    /// <summary>
+    /// Hook for the step of physics of <see cref="RecoilEnemiesToRadius"/>, which moves the enemies in its reach to a
+    /// ring around it, pushing out those inside and drawing in those just outside, like the storm of a silk skill does
+    /// around the player. An enemy that is gone while it is held, destroyed without ever leaving the reach, is let go
+    /// of first. The game's own step stops at the first one that is gone, so every enemy after it went unmoved for as
+    /// long as the pull lasted, every step throwing.
+    /// </summary>
+    private void OnPullEnemies(Action<RecoilEnemiesToRadius> orig, RecoilEnemiesToRadius self) {
+        try {
+            self.enemies.RemoveAll(enemy =>
+                enemy.Obj == null || enemy.Transform == null || enemy.Collider == null || enemy.Recoil == null
+            );
+        } catch (Exception e) {
+            PartSteps.Tell("look at what a pull holds", e);
+        }
+
+        orig(self);
+    }
+
+    /// <summary>
+    /// Hook for <see cref="PlayMakerFSM.SendEvent(string)"/>. While a tink of the local player's hit tells a state
+    /// machine of the room (see <see cref="HitRoomTink"/>), what it tells is told and written down with what it rolled,
+    /// to go to the partner.
+    /// </summary>
+    private void OnFsmSendEvent(Action<PlayMakerFSM, string> orig, PlayMakerFSM self, string eventName) {
+        // Told here as usual, and written down with the dice it rolled, for the partner's game to be told the same with
+        // the same dice. An event that leads nowhere from where the state machine is does nothing. What the state
+        // machine tells itself on the way follows from this over there by itself, but what it judges of the local
+        // player on the way, like which side of it they stand on, is judged here: the way it takes is written down as
+        // for a sign (see WalkOwnSign), and the partner's game goes the same way, where it judged its own player. A cart
+        // of the pirates struck from above rolled off to the side that the player of each game stood on (USER 12-20
+        // "这个可以滑动的炮台不是很同步")
+        if (ReferenceEquals(self, _toldByTink) && Answers(self, eventName)) {
+            var told = _toldByTink;
+            _toldByTink = null;
+            var recording = _signRecording == null && _tinkWayKept ? new SignRecording() : null;
+            if (recording != null) {
+                _signRecording = recording;
+            }
+
+            try {
+                var dice = SharedDice.Record(SendEventCall(orig, self, eventName));
+                var way = recording != null && recording.Ways.TryGetValue(self.Fsm, out var taken) ? taken : null;
+                _toldRoom.Add((eventName, dice, way));
+            } finally {
+                _toldByTink = told;
+                if (recording != null) {
+                    _signRecording = null;
+                }
+            }
+
+            return;
+        }
+
+        orig(self, eventName);
+    }
+
+    /// <summary>
+    /// An event told to a state machine as an action. Made apart from <see cref="OnFsmSendEvent"/>, whose parameters a
+    /// lambda in it made into a closure on every event told to a state machine of the game.
+    /// </summary>
+    private static Action SendEventCall(Action<PlayMakerFSM, string> orig, PlayMakerFSM self, string eventName) {
+        return () => orig(self, eventName);
+    }
+
+    /// <summary>
+    /// Whether an event leads a state machine anywhere from the state it is in.
+    /// </summary>
+    private static bool Answers(PlayMakerFSM fsm, string eventName) {
+        var state = fsm.Fsm.ActiveState;
+        return state != null && Array.Exists(state.Transitions, transition => transition.EventName == eventName) ||
+               Array.Exists(fsm.FsmGlobalTransitions, transition => transition.EventName == eventName);
+    }
+
+    /// <summary>
+    /// Makes a hit of the local player on a tink of the room that tells a state machine of being struck, and sends
+    /// the partner what it told the state machine. A tink was left to the player who struck it, since most only spark
+    /// and fling that player off, but some move the world: a bell that a player struck upwards flew off in their game
+    /// and fell on in the other. The partner's game tells its state machine the same, with the dice this game had as it
+    /// told it, so that the bell flies off at the same angle there (see <see cref="SharedDice"/>). The spark and the
+    /// recoil stay here.
+    /// </summary>
+    /// <param name="tink">The tink that is struck.</param>
+    /// <param name="told">The state machine that it tells.</param>
+    /// <param name="hit">The hit.</param>
+    /// <returns>How the tink responded to the hit.</returns>
+    private IHitResponder.HitResponse HitRoomTink(
+        TinkEffect tink,
+        PlayMakerFSM told,
+        HitInstance hit
+    ) {
+        // A thing that a creature threw goes after the player who struck it, and goes by its name as they struck: what
+        // the tink tells it can put it back into the pool, which takes its name off it. The tink is a strike of this
+        // game's player, to what it tells too (see Blow.IsLocalPlayers)
+        using var blow = Blow.Make(CreatureStruck(told));
+        using var kept = _netClient.UpdateManager.KeepPlace();
+        var turned = TurnThrownToLocalPlayer(tink.gameObject, out var before);
+        var thrownPath = turned != null ? ThrownThings.PathOf(told.gameObject) : null;
+
+        _toldByTink = told;
+        _tinkWayKept = turned == null && !ThrownThings.TryGetMark(told.gameObject, out _);
+        _toldRoom.Clear();
+        var from = told.Fsm.ActiveStateName;
+
+        IHitResponder.HitResponse response;
+        try {
+            response = HitAsLocal(tink, hit);
+        } finally {
+            _toldByTink = null;
+            _tinkWayKept = false;
+        }
+
+        // Where it stood as the first of the ways that sets it rolling began, which it rolls from in every game
+        var place = _toldRoom.Select(each => each.Way).FirstOrDefault(way => way != null && SetsItsBodyGoing(way))
+            ?.Place;
+
+        try {
+            if (_toldRoom.Count == 0) {
+                TurnThrownBack(turned, before);
+            } else if (CreateEventsUpdate(told, _toldRoom, from, thrownPath, place) is { } update &&
+                       _netClient.IsConnected) {
+                SendBlow(update, blow, kept);
+                NoteTraffic(
+                    update.Scene, update.Path, $"sent {_toldRoom.Count} event(s) of a tink to {update.Responder}"
+                );
+            }
+        } finally {
+            _toldRoom.Clear();
+        }
+
+        return response;
+    }
+
+    /// <summary>
+    /// Makes a hit of the local player on an object of the room that is there for the player who strikes it, marked as
+    /// theirs for what the object tells the world of the direction it was struck in (see
+    /// <see cref="OnSendHitInDirection"/>).
+    /// </summary>
+    /// <param name="responder">The object.</param>
+    /// <param name="hit">The hit.</param>
+    /// <returns>How the object responded to the hit.</returns>
+    private IHitResponder.HitResponse HitAsLocal(IHitResponder responder, HitInstance hit) {
+        var last = _localPersonalHit;
+        _localPersonalHit = true;
+        try {
+            return responder.Hit(hit);
+        } finally {
+            _localPersonalHit = last;
+        }
+    }
+
+    /// <summary>
+    /// Sends the partner the direction in which the local player struck a tink of the room, for what moves by it to
+    /// move the same way in their game (see <see cref="ReplayHitInDirection"/>). A tink is the striker's alone - its
+    /// spark and the fling of the player off it - but some things in the world listen for the direction it was struck
+    /// in and move by it: a platform struck along its rails slid off in one game and stood still in the other (USER
+    /// 10-10, "有个打一下会随着轨道滑动过去的方块没有同步"). Only what listens is played there, with the dice this game had,
+    /// not the spark or the fling. A hit response is left be: the partner's game replays the whole hit on it, which
+    /// tells what listens there by itself.
+    /// </summary>
+    private void OnSendHitInDirection(
+        Action<HitResponseBase, GameObject, HitInstance.HitDirection> orig,
+        HitResponseBase self,
+        GameObject source,
+        HitInstance.HitDirection direction
+    ) {
+        CoopHitUpdate? update = null;
+        try {
+            if (!Blow.IsReplayed && HitInDirectionField?.GetValue(self) != null &&
+                (_localPersonalHit || IsLocalHeroPart(source)) && HasMembers) {
+                update = CreateDirectionUpdate(self, source, direction);
+            }
+        } catch (Exception e) {
+            PartSteps.Tell("send a hit of the local player in a direction", e);
+        }
+
+        if (update == null) {
+            orig(self, source, direction);
+            return;
+        }
+
+        using var kept = _netClient.UpdateManager.KeepPlace();
+        var dice = SharedDice.Record(HitCall(orig, self, source, direction));
+        if (_netClient.IsConnected) {
+            update.Hit = SharedDice.Append(update.Hit, dice);
+            SendToRoomMembers(update, place: kept);
+            NoteTraffic(update.Scene, update.Path, $"sent a hit {direction} on {update.Responder}");
+        }
+    }
+
+    /// <summary>
+    /// A hit sent on in a direction as it would be, as an action. Made apart from <see cref="OnSendHitInDirection"/>,
+    /// whose parameters a lambda in it made into a closure on every hit sent on in a direction.
+    /// </summary>
+    private static Action HitCall(
+        Action<HitResponseBase, GameObject, HitInstance.HitDirection> orig,
+        HitResponseBase self,
+        GameObject source,
+        HitInstance.HitDirection direction
+    ) {
+        return () => orig(self, source, direction);
+    }
+
+    /// <summary>
+    /// Whether an object is a part of the local player, such as the slash of their needle. Not by the topmost object
+    /// above both: a player riding a lift sits under the lift, and so does what is in the room on it.
+    /// </summary>
+    private static bool IsLocalHeroPart(GameObject? gameObject) {
+        var hero = HeroController.instance;
+        return gameObject != null && hero != null && gameObject.transform.IsChildOf(hero.transform);
+    }
+
+    /// <summary>
+    /// Creates the update that sends the partner a hit of the local player in a direction on a tink of the room.
+    /// </summary>
+    /// <returns>The update, or null if no member is in the scene or the tink is not one to send.</returns>
+    private CoopHitUpdate? CreateDirectionUpdate(
+        HitResponseBase tink,
+        GameObject? source,
+        HitInstance.HitDirection direction
+    ) {
+        if (!IsAnyMemberInRoom()) {
+            return null;
+        }
+
+        var target = tink.gameObject;
+        var type = tink.GetType();
+        if (!IsPersonal(type) || !IsRoomObject(tink) || PersonalPlaces.Contains(target) ||
+            !TryGetPlace(target, out var scene, out var path)) {
+            return null;
+        }
+
+        var index = Array.IndexOf(target.GetComponents(type), tink);
+        if (index is < 0 or > byte.MaxValue) {
+            return null;
+        }
+
+        // Where it was struck from, and where what struck it sat under: a platform goes by the one, and by the other
+        // when the one gives no way it can go
+        var sourcePosition = source != null ? source.transform.position : target.transform.position;
+        var rootPosition = source != null ? source.transform.root.position : sourcePosition;
+
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write((byte) direction);
+        writer.Write(sourcePosition.x);
+        writer.Write(sourcePosition.y);
+        writer.Write(sourcePosition.z);
+        writer.Write(rootPosition.x);
+        writer.Write(rootPosition.y);
+        writer.Write(rootPosition.z);
+        writer.Flush();
+
+        return new CoopHitUpdate {
+            Kind = CoopHitKind.ObjectDirection,
+            Scene = scene,
+            Path = path,
+            Responder = type.FullName ?? type.Name,
+            Index = (byte) index,
+            Hit = stream.ToArray()
+        };
+    }
+
+    /// <summary>
+    /// Tells what listens for the direction a tink of the room was struck in that the partner struck it so in their
+    /// game, from where they struck it, with the dice their game had (see <see cref="OnSendHitInDirection"/>).
+    /// </summary>
+    private void ReplayHitInDirection(CoopHitUpdate update) {
+        var type = typeof(HitResponseBase).Assembly.GetType(update.Responder);
+        if (type == null || !typeof(HitResponseBase).IsAssignableFrom(type)) {
+            NotReplayed(update, "direction", "that kind of object is unknown here");
+            return;
+        }
+
+        var target = FindPlace(update);
+        if (target == null) {
+            NotReplayed(update, "direction", "the object is not here");
+            return;
+        }
+
+        var components = target.GetComponents(type);
+        if (update.Index >= components.Length || components[update.Index] is not HitResponseBase tink) {
+            NotReplayed(update, "direction", $"the object has only {components.Length} parts of that kind here");
+            return;
+        }
+
+        if (!tink.isActiveAndEnabled || !IsRoomObject(tink)) {
+            NotReplayed(update, "direction", "the object is switched off or not a part of the room here");
+            return;
+        }
+
+        HitInstance.HitDirection direction;
+        Vector3 sourcePosition, rootPosition;
+        int[]? dice;
+        try {
+            using var reader = new BinaryReader(new MemoryStream(update.Hit));
+            direction = (HitInstance.HitDirection) reader.ReadByte();
+            sourcePosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            rootPosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            dice = SharedDice.Read(reader);
+        } catch (Exception e) {
+            Logger.Warn($"Could not read a hit of the partner in a direction on {update.Path}: {e.Message}");
+            return;
+        }
+
+        // A stand-in where what struck it was, under one where that sat
+        if (_directionSourceRoot == null || _directionSource == null) {
+            if (_directionSourceRoot != null) {
+                Object.Destroy(_directionSourceRoot);
+            }
+
+            _directionSourceRoot = new GameObject("Coop Direction Hit Source Root");
+            Object.DontDestroyOnLoad(_directionSourceRoot);
+            _directionSource = CreateHitSource("Coop Direction Hit Source");
+            _directionSource.transform.SetParent(_directionSourceRoot.transform, false);
+        }
+
+        _directionSourceRoot.transform.position = rootPosition;
+        _directionSource.transform.position = sourcePosition;
+        TurnThrownToStriker(target, update);
+
+        var source = _directionSource;
+        if (Replay(
+                update, tink, "direction",
+                () => SharedDice.Throw(dice, () => tink.SendHitInDirection(source, direction))
+            )) {
+            NoteReplayed(update, "direction", true);
+        }
+    }
+
+    /// <summary>
+    /// Creates the update that sends the events that a state machine of the room was told here to the partner.
+    /// </summary>
+    /// <param name="fsm">The state machine.</param>
+    /// <param name="events">The events, each with the dice as it was told.</param>
+    /// <param name="from">The state that it was told them in, which a state machine a moment behind in another game
+    /// waits for (see <see cref="ComesToTake"/>).</param>
+    /// <param name="thrownPath">For a state machine of a thing that a creature threw, its path as it was before it
+    /// was told them (see <see cref="ThrownThings.PathOf(GameObject)"/>), which they can take away.</param>
+    /// <param name="place">For a thing that rolls by itself once it is set going, where it stood as it was told them
+    /// (see <see cref="RollingPlace"/>), or null.</param>
+    /// <returns>The update, or null if no member is in the scene or the object can't be found by others.</returns>
+    private CoopHitUpdate? CreateEventsUpdate(
+        PlayMakerFSM fsm,
+        List<(string EventName, int[] Dice, SignWay? Way)> events,
+        string from,
+        string? thrownPath,
+        Vector2? place
+    ) {
+        if (!IsAnyMemberInRoom()) {
+            return null;
+        }
+
+        var target = fsm.gameObject;
+        string scene, path;
+        if (thrownPath != null) {
+            scene = SceneManager.GetActiveScene().name;
+            path = thrownPath;
+        } else if (!IsRoomObject(fsm) || !TryGetPlace(target, out scene, out path)) {
+            return null;
+        }
+
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write((byte) events.Count);
+        foreach (var (eventName, dice, _) in events) {
+            writer.Write(eventName);
+            SharedDice.Write(writer, dice);
+        }
+
+        writer.Write(from);
+
+        // The way that each took it in the same breath, which the partner's game goes (see ReplayObjectEvents), and
+        // where it stood
+        foreach (var (_, _, way) in events) {
+            var steps = way != null && way.States.Count <= MaxSignWaySteps ? way.States.Count : 0;
+            writer.Write((byte) steps);
+            for (var i = 0; i < steps; i++) {
+                writer.Write(way!.States[i].Name);
+                writer.Write(way.LeftAt[i] is >= 0 and < LeftByTelling ? (byte) way.LeftAt[i] : LeftByTelling);
+            }
+        }
+
+        writer.Write(place.HasValue);
+        if (place is { } at) {
+            writer.Write(at.x);
+            writer.Write(at.y);
+        }
+
+        writer.Flush();
+
+        return new CoopHitUpdate {
+            Kind = CoopHitKind.ObjectEvents,
+            Scene = scene,
+            Path = path,
+            Responder = MachineKeys.Of(fsm),
+            Hit = stream.ToArray()
+        };
+    }
+
+    /// <summary>
+    /// Tells a state machine of the room the events that it was told in the partner's game, each with the dice their
+    /// game had as it was told: by a tink of the partner's attack, or by the director of a game of the festival.
+    /// </summary>
+    /// <param name="update">The events.</param>
+    /// <returns>Whether this game is through with it: false where the thing cannot take it yet.</returns>
+    private bool ReplayObjectEvents(CoopHitUpdate update) {
+        var target = FindPlace(update);
+        if (target == null) {
+            NotReplayed(update, "events", "the object is not here");
+            return true;
+        }
+
+        var told = MachineKeys.Find(target, update.Responder);
+        if (told == null) {
+            NotReplayed(update, "events", "the object has no such state machine here");
+            return true;
+        }
+
+        if (!told.isActiveAndEnabled || !IsRoomObject(told)) {
+            NotReplayed(update, "events", "the state machine is switched off or not a part of the room here");
+            return true;
+        }
+
+        ToldEvents toldThere;
+        try {
+            toldThere = ReadEvents(update);
+        } catch (IOException) {
+            Logger.Warn($"Could not read the events the partner's game told {update.Path}");
+            return true;
+        }
+
+        var (events, fromThere) = toldThere;
+
+        // One on a state machine a moment behind on its way to the state that theirs took it in waits for it (see
+        // ComesToTake)
+        if (MayWait(update) && ComesToTake(told, fromThere, state => EventsWay(told.Fsm, state, events))) {
+            return false;
+        }
+
+        // Nothing strikes a thing while its tinks are off, as a ball of a fight that fell out of sight here a moment
+        // before the one there was struck away on the last of its fall: told so all the same, it flew off once more from
+        // where it lay, unseen, and was still away as the next volley called it (two test games, 12-22). One on its way
+        // to where theirs was struck waits for it. What struck a creature there strikes it here, whatever the creature
+        // does here as it comes (see ReplayHit)
+        if (OwnCreatures.Owning(told.gameObject) == null && !CanBeStruck(told)) {
+            if (MayWait(update) && told.Fsm.ActiveState is { } here && told.Fsm.GetState(fromThere) is { } there &&
+                Entity.Action.FsmReader.StatesAfter(here).Contains(there)) {
+                return false;
+            }
+
+            NotReplayed(update, "events", $"nothing can strike it in '{told.ActiveStateName}' here");
+            ReplayedStrike?.Invoke(target, update.PlayerId, update.Strike);
+            return true;
+        }
+
+        TurnThrownToStriker(target, update);
+        if (toldThere.Place is { } place && told.Fsm.ActiveState is { } now &&
+            EventsWay(told.Fsm, now, events) != null) {
+            PutRolling(told.gameObject, place, "strike");
+        }
+
+        // Each goes the way it took theirs in the same breath, step by step as a sign's does, where something of it
+        // judges a player (see OnFsmSendEvent and WalkSignHere)
+        var answered = false;
+        var decided = 0;
+        var played = Replay(update, told, "events", () => {
+            for (var i = 0; i < events.Count; i++) {
+                var (eventName, dice) = events[i];
+                answered |= Answers(told, eventName);
+                var walk = i < toldThere.Ways.Count ? EventWalk(told.Fsm, eventName, toldThere.Ways[i]) : null;
+                if (walk != null) {
+                    _signWalks[told.Fsm] = walk;
+                }
+
+                try {
+                    SharedDice.Throw(dice, () => TellAndWalk(told, eventName, walk));
+                } finally {
+                    if (walk != null) {
+                        _signWalks.Remove(told.Fsm);
+                        decided += walk.Redirected;
+                    }
+                }
+            }
+        });
+        if (!played) {
+            return true;
+        }
+
+        NoteReplayed(update, "events", answered, decided > 0 ? $"{decided} way(s) decided as there" : null);
+        ReplayedStrike?.Invoke(target, update.PlayerId, update.Strike);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether an attack can reach one of the tinks that tell a state machine of being struck now, or none does.
+    /// </summary>
+    private static bool CanBeStruck(PlayMakerFSM told) {
+        var tells = false;
+        foreach (var tink in told.GetComponentsInChildren<TinkEffect>(true)) {
+            if (!ReferenceEquals(TinkFsmField?.GetValue(tink), told)) {
+                continue;
+            }
+
+            // An attack finds it by a collider of its own, or of what is under it
+            tells = true;
+            var colliders = tink.GetComponents<Collider2D>();
+            if (colliders.Length == 0) {
+                colliders = tink.GetComponentsInChildren<Collider2D>();
+            }
+
+            if (tink.isActiveAndEnabled && Array.Exists(colliders, each => each.enabled)) {
+                return true;
+            }
+        }
+
+        return !tells;
+    }
+
+    /// <summary>
+    /// Reads the events that a state machine of the room was told in another game, each with the dice as it was told
+    /// there, and the state that it was told them in (see <see cref="CreateEventsUpdate"/>).
+    /// </summary>
+    private static ToldEvents ReadEvents(CoopHitUpdate update) {
+        var told = new ToldEvents();
+        using var reader = new BinaryReader(new MemoryStream(update.Hit));
+        var count = reader.ReadByte();
+        for (var i = 0; i < count; i++) {
+            var eventName = reader.ReadString();
+            told.Events.Add((eventName, SharedDice.Read(reader) ?? []));
+        }
+
+        told.From = reader.ReadString();
+        for (var i = 0; i < count; i++) {
+            var states = new string[reader.ReadByte()];
+            var leftAt = new int[states.Length];
+            for (var j = 0; j < states.Length; j++) {
+                states[j] = reader.ReadString();
+                var at = reader.ReadByte();
+                leftAt[j] = at == LeftByTelling ? -1 : at;
+            }
+
+            told.Ways.Add((states, leftAt));
+        }
+
+        if (reader.ReadBoolean()) {
+            told.Place = new Vector2(reader.ReadSingle(), reader.ReadSingle());
+        }
+
+        return told;
+    }
+
+    /// <summary>
+    /// Tells a state machine of the room an event of the partner's tink, and has it go on the way that it took theirs,
+    /// if one came (see <see cref="EventWalk"/>): the event itself first, as the game tells it, which something here may
+    /// turn down, and then on the way from wherever the state machine stops on it, as a sign's way goes (see Walk),
+    /// once the event took it onto the way.
+    /// </summary>
+    private static void TellAndWalk(PlayMakerFSM told, string eventName, SignWalk? walk) {
+        told.SendEvent(eventName);
+        if (walk is { At: > 0 }) {
+            Walk(walk);
+        }
+    }
+
+    /// <summary>
+    /// Whether a way that a state machine of the room took sets its body going: a state of it sets how fast its own
+    /// object goes, or pushes it, as the cart of the pirates is sent rolling (see <see cref="RollingPlace"/>). A
+    /// character that turns round to greet a sign, which walks by itself in each game, is not put where it stood there.
+    /// </summary>
+    private static bool SetsItsBodyGoing(SignWay way) {
+        var body = way.Fsm.GameObject;
+        return way.States.Exists(
+            state => Array.Exists(state.Actions, action => action.Enabled && SetsGoing(action, body))
+        );
+    }
+
+    /// <summary>
+    /// Whether an action sets how fast an object goes, or pushes it: one of the kinds that set a velocity or add a
+    /// force, given that object.
+    /// </summary>
+    private static bool SetsGoing(FsmStateAction action, GameObject body) {
+        var name = action.GetType().Name;
+        if (name.StartsWith("Get", StringComparison.Ordinal) ||
+            !name.Contains("Velocity") && !name.Contains("Force")) {
+            return false;
+        }
+
+        foreach (var field in action.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public)) {
+            if (field.FieldType == typeof(FsmOwnerDefault) && field.GetValue(action) is FsmOwnerDefault given &&
+                action.Fsm.GetOwnerDefaultTarget(given) == body) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The walk that a state machine goes as it is told an event of the partner's tink, the way it took theirs (see
+    /// <see cref="ToldEvents.Ways"/>), or null if no way came, if the event takes this one elsewhere from where it is,
+    /// which goes its own way then as before, if this one has no such state, or if another walk takes it already.
+    /// </summary>
+    private SignWalk? EventWalk(Fsm fsm, string eventName, (string[] States, int[] LeftAt) way) {
+        if (way.States.Length == 0 || _signWalks.ContainsKey(fsm) || fsm.ActiveState is not { } from ||
+            TakenOn(fsm, from, eventName)?.ToState != way.States[0]) {
+            return null;
+        }
+
+        var states = new FsmState[way.States.Length];
+        for (var i = 0; i < states.Length; i++) {
+            if (fsm.GetState(way.States[i]) is not { } state) {
+                return null;
+            }
+
+            states[i] = state;
+        }
+
+        return new SignWalk(fsm, states, way.LeftAt);
+    }
+
+    /// <summary>
+    /// The events that a state machine of the room was told in the partner's game, as <see cref="ReadEvents"/> reads
+    /// them (see <see cref="CreateEventsUpdate"/>).
+    /// </summary>
+    private sealed class ToldEvents {
+        /// <summary>
+        /// Each event, with the dice as it was told.
+        /// </summary>
+        public List<(string EventName, int[] Dice)> Events { get; } = [];
+
+        /// <summary>
+        /// The state it was told them in.
+        /// </summary>
+        public string From { get; set; } = "";
+
+        /// <summary>
+        /// For each event, the states it went to in the same breath and the action of the state before that it left
+        /// that state at, or -1 (see <see cref="SignWay"/>); none for one whose way was not written down.
+        /// </summary>
+        public List<(string[] States, int[] LeftAt)> Ways { get; } = [];
+
+        /// <summary>
+        /// For a thing that rolls by itself once it is set going, where it stood (see <see cref="RollingPlace"/>).
+        /// </summary>
+        public Vector2? Place { get; set; }
+
+        public void Deconstruct(out List<(string EventName, int[] Dice)> events, out string from) {
+            events = Events;
+            from = From;
+        }
+    }
+
+    /// <summary>
+    /// Where a thing of the room stands that a strike sets rolling or sliding by itself, which it does from there in
+    /// every game, as a cart of the pirates does when it is struck: one with a body of its own that the physics moves,
+    /// not a creature, which goes as every game runs it, nor one held on a joint, like a lantern on its chain, which
+    /// swings back to where its joint holds it. Null for anything else. It is put there only where the way that the
+    /// strike took it sets its body going (see <see cref="SetsItsBodyGoing"/>).
+    /// </summary>
+    /// <param name="thing">The thing that the strike tells.</param>
+    private static Vector2? RollingPlace(GameObject thing) {
+        return thing.TryGetComponent<Rigidbody2D>(out var body) && body.bodyType == RigidbodyType2D.Dynamic &&
+               body.simulated && !thing.TryGetComponent<Joint2D>(out _) &&
+               thing.GetComponentInParent<HealthManager>() == null
+            ? body.position
+            : null;
+    }
+
+    /// <summary>
+    /// Puts a thing that rolls by itself once it is set going where it stood in the partner's game as their strike or
+    /// bump set it going, so that it rolls from there here too: each game rolled its own from where it stood there,
+    /// and after a few strikes the carts of the two games stood apart (USER 12-20 "这个可以滑动的炮台不是很同步"). Only
+    /// as it is set going, however near, as a creature is put as it makes a move.
+    /// </summary>
+    /// <param name="thing">The thing.</param>
+    /// <param name="place">Where it stood there.</param>
+    /// <param name="by">What set it going there, for the log.</param>
+    private static void PutRolling(GameObject thing, Vector2 place, string by) {
+        if (RollingPlace(thing) is not { } here || !thing.TryGetComponent<Rigidbody2D>(out var body)) {
+            return;
+        }
+
+        body.position = place;
+        var position = thing.transform.position;
+        thing.transform.position = new Vector3(place.x, place.y, position.z);
+        Logger.Info(
+            $"[Strikes] '{thing.name}' is put where it stood in the game of the player whose {by} set it going, " +
+            $"{Vector2.Distance(here, place):F2} away"
+        );
+    }
+
+    /// <summary>
+    /// The way by which the first of some events that a state machine is told takes it on from a state, or null where
+    /// none does (see <see cref="ComesToTake"/>).
+    /// </summary>
+    private static FsmTransition? EventsWay(Fsm fsm, FsmState state, List<(string EventName, int[] Dice)> events) {
+        foreach (var (eventName, _) in events) {
+            if (TakenOn(fsm, state, eventName) is { } way) {
+                return way;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The figure of a player in this room that creatures go after, or null if they have none here.
+    /// </summary>
+    /// <param name="playerId">The ID of the player.</param>
+    private GameObject? FigureOf(ushort playerId) {
+        return _playerData.TryGetValue(playerId, out var player) && player.PlayerObject is { } figure &&
+               PlayerTargetRegistry.GetTrackedPlayers().Contains(figure)
+            ? figure
+            : null;
+    }
+
+    /// <summary>
+    /// The tags of damage of the game by their name, as found (see <see cref="FindTag"/>), with null for a name that
+    /// names none.
+    /// </summary>
+    private static readonly Dictionary<string, DamageTag?> TagsByName = new();
+
+    /// <summary>
+    /// How often a tag that is on an enemy already goes to the members as it is put on again, at most, in seconds.
+    /// </summary>
+    private const float TagAgainInterval = 0.5f;
+
+    /// <summary>
+    /// A tag of damage of the game by its name, or null if there is none of that name.
+    /// </summary>
+    private static DamageTag? FindTag(string name) {
+        // A name known to name none names none still; a tag that was unloaded since is looked for again
+        if (TagsByName.TryGetValue(name, out var known)) {
+            if (known is null) {
+                return null;
+            }
+
+            if (known != null) {
+                return known;
+            }
+        }
+
+        foreach (var found in Resources.FindObjectsOfTypeAll<DamageTag>()) {
+            if (found != null) {
+                TagsByName[found.name] = found;
+            }
+        }
+
+        if (TagsByName.TryGetValue(name, out var tag) && tag != null) {
+            return tag;
+        }
+
+        TagsByName[name] = null;
+        Logger.Warn($"[Tags] There is no tag of damage '{name}' in this game to show");
+        return null;
+    }
+
+    /// <summary>
+    /// Creates the update that sends a hit of the local player to the members in the room.
+    /// </summary>
+    /// <returns>The update, or null if no member is in the scene or the object can't be found by others.</returns>
+    private CoopHitUpdate? CreateUpdate(Component component, HitInstance hit) {
+        if (!IsAnyMemberInRoom()) {
+            return null;
+        }
+
+        var target = component.gameObject;
+        if (!TryGetPlace(target, out var scene, out var path)) {
+            return null;
+        }
+
+        var type = component.GetType();
+        var index = Array.IndexOf(target.GetComponents(type), component);
+        if (index is < 0 or > byte.MaxValue || type.FullName == null) {
+            return null;
+        }
+
+        return new CoopHitUpdate {
+            Scene = scene,
+            Path = path,
+            Responder = type.FullName,
+            Index = (byte) index,
+            Hit = WriteHit(hit, component)
+        };
+    }
+
+    /// <summary>
+    /// Creates the update that sends a touch of the local player's attack on an object of the room to the members in
+    /// the room, or of their body on a thing that a creature threw.
+    /// </summary>
+    /// <param name="receiver">The component that tells the object of the touch.</param>
+    /// <param name="attack">What touches it.</param>
+    /// <param name="thrownPath">For a thing that a creature threw, its path as it was before the touch (see
+    /// <see cref="ThrownThings.PathOf(GameObject)"/>), which the touch can take away.</param>
+    /// <param name="callback">For a receiver that hears more than one kind of touch, which it was.</param>
+    /// <returns>The update, or null if no member is in the scene or the object can't be found by others.</returns>
+    private CoopHitUpdate? CreateTouchUpdate(
+        Component receiver,
+        Collider2D attack,
+        string? thrownPath = null,
+        string? callback = null
+    ) {
+        if (!IsAnyMemberInRoom()) {
+            return null;
+        }
+
+        var target = receiver.gameObject;
+        var type = receiver.GetType();
+        var index = Array.IndexOf(target.GetComponents(type), receiver);
+        string scene, path;
+        if (thrownPath != null) {
+            scene = SceneManager.GetActiveScene().name;
+            path = thrownPath;
+        } else if (!TryGetPlace(target, out scene, out path)) {
+            return null;
+        }
+
+        if (index is < 0 or > byte.MaxValue || type.FullName == null) {
+            return null;
+        }
+
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        var position = attack.transform.position;
+        writer.Write(position.x);
+        writer.Write(position.y);
+        writer.Write(position.z);
+        writer.Write(attack.name);
+        writer.Write(attack.tag);
+        writer.Write(attack.gameObject.layer);
+        WriteRanges(writer, target);
+        writer.Flush();
+
+        return new CoopHitUpdate {
+            Kind = CoopHitKind.ObjectTouch,
+            Scene = scene,
+            Path = path,
+            Responder = callback == null ? type.FullName : $"{type.FullName}.{callback}",
+            Index = (byte) index,
+            Hit = stream.ToArray()
+        };
+    }
+
+    /// <summary>
+    /// Replays a touch of the partner's attack on the local copy of the object of the room that it touched, through
+    /// the same component that told the object of it in their game.
+    /// </summary>
+    /// <param name="update">The touch.</param>
+    /// <returns>Whether this game is through with it: false where the thing cannot take it yet.</returns>
+    private bool ReplayTouch(CoopHitUpdate update) {
+        var typeName = update.Responder;
+        string? callback = null;
+        var proxyName = typeof(PlayMakerUnity2DProxy).FullName + ".";
+        if (typeName.StartsWith(proxyName, StringComparison.Ordinal)) {
+            callback = typeName.Substring(proxyName.Length);
+            typeName = typeof(PlayMakerUnity2DProxy).FullName;
+        }
+
+        var type = Array.Find(TouchReceiverTypes, touchType => touchType.FullName == typeName);
+        if (type == null) {
+            NotReplayed(update, "touch", "that kind of receiver is unknown here");
+            return true;
+        }
+
+        var target = FindPlace(update);
+        if (target == null) {
+            NotReplayed(update, "touch", "the object is not here");
+            return true;
+        }
+
+        if (!target.activeInHierarchy) {
+            NotReplayed(update, "touch", "the object is switched off here");
+            return true;
+        }
+
+        var receivers = target.GetComponents(type);
+        if (update.Index >= receivers.Length) {
+            NotReplayed(update, "touch", $"the object has only {receivers.Length} receivers of that kind here");
+            return true;
+        }
+
+        var receiver = receivers[update.Index];
+        if (!IsRoomObject(receiver)) {
+            NotReplayed(update, "touch", "the object is not a part of the room here");
+            return true;
+        }
+
+        if (MayWait(update) && IsStrike(update) && IsBetweenHits(target)) {
+            return false;
+        }
+
+        if (!TryReadTouch(update.Hit, out var touch)) {
+            Logger.Warn($"Could not read a touch of the partner on {update.Path}");
+            return true;
+        }
+
+        var attack = GetTouchSource(touch);
+        TurnThrownToStriker(target, update);
+
+        SetReplayedRanges(target, touch.Ranges);
+
+        var flew = FliesOn(receiver);
+        var answered = false;
+        if (!Replay(update, receiver, "touch", () => answered = AnswersAttack(
+                () => SharedDice.Throw(touch.Dice, () => TellOfTouch(receiver, attack, callback)), touch.HitName
+            ) || flew && !FliesOn(receiver))) {
+            return true;
+        }
+
+        NoteReplayed(update, "touch", answered, DescribeMoves(receiver));
+        ReplayedStrike?.Invoke(target, update.PlayerId, update.Strike);
+        return true;
+    }
+
+    /// <summary>
+    /// Notes a hit or touch of the partner that was replayed, and whether the object answered it here. The partner's
+    /// game sends only what was answered there, so one that is not answered here means that the object here is not
+    /// where it is there, or that a check of it came out another way. Both players cutting the same grass does it all
+    /// the time; <see cref="CoopStateCheck"/> shows it with a difference that lasts.
+    /// </summary>
+    /// <param name="update">The hit or touch.</param>
+    /// <param name="what">What kind of thing it is, as a word.</param>
+    /// <param name="answered">Whether the object answered it here.</param>
+    /// <param name="moves">What it did to the state machines here (see <see cref="DescribeMoves"/>), or null.</param>
+    private static void NoteReplayed(CoopHitUpdate update, string what, bool answered, string? moves = null) {
+        var did = string.IsNullOrEmpty(moves) ? "" : $" ({moves})";
+        var uncounted = update.Uncounted ? ", which its breakable did not count there, nor here" : "";
+        NoteTraffic(
+            update.Scene,
+            update.Path,
+            $"got a {what} through {update.Responder}{uncounted}, replayed{AfterWaiting(update)}" +
+            (answered ? did : $", but the object did not answer it here{did}")
+        );
+    }
+
+    /// <summary>
+    /// Notes a hit or touch of the partner that could not be replayed.
+    /// </summary>
+    private static void NotReplayed(CoopHitUpdate update, string what, string reason) {
+        NoteTraffic(
+            update.Scene, update.Path,
+            $"got a {what} through {update.Responder}, not replayed{AfterWaiting(update)}: {reason}"
+        );
+    }
+
+    /// <summary>
+    /// Notes a hit or touch on an object of the room that went between the games, and writes it into the log: every
+    /// strike on a thing of the room, what it struck and what it did there, in the game that struck and in the game
+    /// that replayed it. These were written before only once the two games had come out apart for long enough, and a
+    /// door that one game counted one strike fewer on, while the saves of both already had it broken, left nothing in
+    /// the log of either (USER 10-30, "日志还是回到每刀劈在什么上面都记比较好").
+    /// </summary>
+    private static void NoteTraffic(string scene, string path, string text) {
+        if (Traffic.Count >= TrafficCapacity) {
+            Traffic.Dequeue();
+        }
+
+        Traffic.Enqueue((Time.unscaledTime, scene, path, text));
+        Logger.Info($"[Strikes] {scene} '{path}': {text}");
+    }
+
+    /// <summary>
+    /// The hits and touches that went between the games since the given time for an object, one of its parents or one
+    /// of its children, as text with how long ago each was, oldest first.
+    /// </summary>
+    /// <param name="scene">The scene of the object.</param>
+    /// <param name="path">The path of the object in its scene.</param>
+    /// <param name="since">The unscaled time to go back to.</param>
+    internal static List<string> GetTraffic(string scene, string path, float since) {
+        var lines = new List<string>();
+        var now = Time.unscaledTime;
+        foreach (var (time, trafficScene, trafficPath, text) in Traffic) {
+            if (time < since || trafficScene != scene || !IsSameOrRelated(path, trafficPath)) {
+                continue;
+            }
+
+            var ago = (now - time).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            lines.Add(trafficPath == path ? $"{ago} s ago: {text}" : $"{ago} s ago: {text} (on {trafficPath})");
+        }
+
+        return lines;
+    }
+
+    /// <summary>
+    /// Whether two paths are of the same object, or one is of a parent of the other.
+    /// </summary>
+    private static bool IsSameOrRelated(string path, string other) {
+        return path == other || other.StartsWith(path + "/", StringComparison.Ordinal) ||
+               path.StartsWith(other + "/", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Tells a component that hears of touches of an attack touching its object, as Unity does.
+    /// </summary>
+    /// <param name="receiver">The component.</param>
+    /// <param name="attack">What touches its object.</param>
+    /// <param name="callback">For a receiver that hears more than one kind of touch, which it was.</param>
+    private static void TellOfTouch(Component receiver, Collider2D attack, string? callback) {
+        switch (receiver) {
+            case PlayMakerUnity2DProxy proxy when callback == ProxyStay:
+                proxy.OnTriggerStay2D(attack);
+                break;
+            case PlayMakerUnity2DProxy proxy when callback == ProxyExit:
+                proxy.OnTriggerExit2D(attack);
+                break;
+            case PlayMakerUnity2DProxy proxy:
+                proxy.OnTriggerEnter2D(attack);
+                break;
+            case PlayMakerTriggerEnter2D enter:
+                enter.OnTriggerEnter2D(attack);
+                break;
+            case PlayMakerTriggerStay2D stay:
+                stay.OnTriggerStay2D(attack);
+                break;
+            case PlayMakerTriggerExit2D exit:
+                exit.OnTriggerExit2D(attack);
+                break;
+            case CustomPlayMakerTriggerStay2D customStay:
+                customStay.OnTriggerStay2D(attack);
+                break;
+            case EnemyBullet bullet:
+                bullet.OnTriggerEnter2D(attack);
+                break;
+            case FireballProjectile rock:
+                rock.OnTriggerEnter2D(attack);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Gets the object that replayed touches come from and gives it the name, place and kind of the partner's attack,
+    /// which is what the actions that listen for a touch look at.
+    /// </summary>
+    private Collider2D GetTouchSource(TouchSourceState state) {
+        if (_touchSource == null) {
+            // Switched off, since it only stands for the partner's attack and must not touch anything itself
+            _touchSource = CreateHitSource("Coop Touch Source").AddComponent<BoxCollider2D>();
+            _touchSource.isTrigger = true;
+            _touchSource.enabled = false;
+        }
+
+        var source = _touchSource.gameObject;
+        source.name = state.Name;
+        source.transform.position = state.Position;
+        source.layer = state.Layer is >= 0 and < 32 ? state.Layer : (int) PhysLayers.HERO_ATTACK;
+
+        try {
+            source.tag = state.Tag;
+        } catch (UnityException) {
+            source.tag = "Untagged";
+        }
+
+        return _touchSource;
+    }
+
+    /// <summary>
+    /// Reads a touch that <see cref="CreateTouchUpdate"/> wrote.
+    /// </summary>
+    /// <returns>Whether the touch could be read.</returns>
+    private static bool TryReadTouch(byte[] data, out TouchSourceState touch) {
+        touch = default;
+
+        try {
+            using var reader = new BinaryReader(new MemoryStream(data));
+            touch.Position = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            touch.Name = reader.ReadString();
+            touch.Tag = reader.ReadString();
+            touch.Layer = reader.ReadInt32();
+            touch.Ranges = ReadRanges(reader);
+
+            // What the touch rolled in the game of the player who struck, after the touch, and the name that what it
+            // set going rolls under from then on
+            touch.Dice = SharedDice.Read(reader);
+            touch.HitName = ReadHitName(reader);
+            return true;
+        } catch (IOException) {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Gets the object that replayed hits come from and gives it the state of the object that the hit came from.
+    /// </summary>
+    private GameObject GetHitSource(HitSourceState state) {
+        GameObject source;
+        if (state.HasBody) {
+            if (_movingHitSource == null) {
+                var moving = CreateHitSource("Coop Moving Hit Source");
+                _movingHitSource = moving.AddComponent<Rigidbody2D>();
+                _movingHitSource.bodyType = RigidbodyType2D.Kinematic;
+            }
+
+            source = _movingHitSource.gameObject;
+            _movingHitSource.linearVelocity = state.Velocity;
+        } else {
+            if (_hitSource == null) {
+                _hitSource = CreateHitSource("Coop Hit Source");
+            }
+
+            source = _hitSource;
+        }
+
+        source.transform.position = state.Position;
+        source.layer = state.Layer is >= 0 and < 32 ? state.Layer : (int) PhysLayers.HERO_ATTACK;
+
+        try {
+            source.tag = state.Tag;
+        } catch (UnityException) {
+            source.tag = "Untagged";
+        }
+
+        return source;
+    }
+
+    /// <summary>
+    /// Creates an object that replayed hits come from, marked as a remote attack.
+    /// </summary>
+    private static GameObject CreateHitSource(string name) {
+        var source = new GameObject(name);
+        source.AddComponent<RemoteAttackComponent>();
+        Object.DontDestroyOnLoad(source);
+        return source;
+    }
+
+    /// <summary>
+    /// The name of the cocoon that a death leaves behind, taken once from the prefab that the game spawns it from,
+    /// or null while it has not been found yet.
+    /// </summary>
+    private static string? _heroCocoonName;
+
+    /// <summary>
+    /// Whether the object that was hit is a cocoon left behind by a death. The name comes from the prefab the game
+    /// spawns rather than a name written out here, so it holds in every language the game runs in.
+    /// </summary>
+    /// <param name="responder">The object that is hit.</param>
+    /// <returns>true if the object is a cocoon left behind by a death; otherwise false.</returns>
+    private static bool IsHeroCocoon(IHitResponder responder) {
+        if (responder is not Component component) {
+            return false;
+        }
+
+        if (_heroCocoonName == null) {
+            var gameManager = global::GameManager.instance;
+            var sceneManager = gameManager == null ? null : gameManager.GetSceneManager();
+            var prefab = sceneManager == null
+                ? null
+                : sceneManager.GetComponent<CustomSceneManager>()?.heroCorpsePrefab;
+            if (prefab == null) {
+                return false;
+            }
+
+            _heroCocoonName = prefab.name;
+        }
+
+        return component.gameObject.name.StartsWith(_heroCocoonName, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether an object is a part of the room itself, which both games have in the same place: in a scene rather than
+    /// kept across scenes, placed there rather than spawned, and neither a creature nor a part of one, since enemy
+    /// sync takes care of creatures. A creature that every game runs by itself is one, with its parts, and takes hits
+    /// as the room's objects do (see OwnCreatures); so is a part of one with health of its own, like the chomper under
+    /// the lily pad of the clover woods, which took the blows of each player in their own game alone (to 12-01). The
+    /// kinds that were replayed before the others count when spawned too (see
+    /// <see cref="ReplayedWhenSpawnedTypes"/>), and so does a thing that a creature threw, which both games know by
+    /// its name (see <see cref="ThrownThings"/>).
+    /// </summary>
+    internal static bool IsRoomObject(Component component) {
+        // A thing that a creature threw, which every game knows by its name rather than by a place in the room, and so
+        // a creature that a creature that every game runs by itself made, its summon (see OwnCreatures.TakeSummon)
+        var isThrown = ThrownThings.Count > 0 && ThrownThings.IsThrown(component.gameObject) ||
+                       OwnCreatures.IsOfSummon(component.gameObject);
+        var scene = component.gameObject.scene;
+        if (!isThrown && (!scene.IsValid() || scene.name == "DontDestroyOnLoad") ||
+            component.GetComponentInParent<HealthManager>(true) is { } creature &&
+            OwnCreatures.OwningHealth(creature) == null) {
+            return false;
+        }
+
+        var countsWhenSpawned = isThrown || IsOfType(
+            component.GetType(), ReplayedWhenSpawnedTypes, IsReplayedWhenSpawnedByType
+        );
+        for (var current = component.transform; !countsWhenSpawned && current != null; current = current.parent) {
+            if (current.name.Contains("(Clone)")) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether objects of the given type are there for the player who hits them (see <see cref="PersonalTypes"/>).
+    /// </summary>
+    internal static bool IsPersonal(Type type) {
+        return IsOfType(type, PersonalTypes, IsPersonalByType);
+    }
+
+    /// <summary>
+    /// Whether a type is one of the given types or derives from one, remembered per type.
+    /// </summary>
+    private static bool IsOfType(Type type, Type[] types, Dictionary<Type, bool> known) {
+        if (!known.TryGetValue(type, out var isOfType)) {
+            isOfType = Array.Exists(types, candidate => candidate.IsAssignableFrom(type));
+            known[type] = isOfType;
+        }
+
+        return isOfType;
+    }
+
+    /// <summary>
+    /// Writes what the ranges of an object have inside them, in the order <see cref="GetRanges"/> finds them: how many
+    /// of what each counts, and for an alert range whether it says that a player is near. An object that takes a hit
+    /// only while the player is near goes by these. A range of a creature under the object is left out: asking it
+    /// whether a player is near picks whom the creature goes after, and the creature is kept in step by its own sync.
+    /// </summary>
+    private static void WriteRanges(BinaryWriter writer, GameObject target) {
+        var ranges = GetRanges(target);
+        var count = Mathf.Min(ranges.Count, byte.MaxValue);
+        writer.Write((byte) count);
+        for (var i = 0; i < count; i++) {
+            var isCreatures = IsCreatureRange(ranges[i]);
+            writer.Write((byte) (isCreatures ? 0 : Mathf.Min(ranges[i].InsideCount, byte.MaxValue)));
+            writer.Write(!isCreatures && ranges[i] is AlertRange alertRange && alertRange.IsHeroInRange());
+        }
+    }
+
+    /// <summary>
+    /// Reads what <see cref="WriteRanges"/> wrote.
+    /// </summary>
+    private static RangeState[] ReadRanges(BinaryReader reader) {
+        var ranges = new RangeState[reader.ReadByte()];
+        for (var i = 0; i < ranges.Length; i++) {
+            ranges[i].Inside = reader.ReadByte();
+            ranges[i].InRange = reader.ReadBoolean();
+        }
+
+        return ranges;
+    }
+
+    /// <summary>
+    /// Gives the ranges of an object whose hit or touch is replayed what they had inside them in the partner's game,
+    /// until the replay is over. What the object checks later, after waiting a moment, goes by this game.
+    /// </summary>
+    private static void SetReplayedRanges(GameObject target, RangeState[] states) {
+        var ranges = GetRanges(target);
+        for (var i = 0; i < ranges.Count && i < states.Length; i++) {
+            if (!IsCreatureRange(ranges[i])) {
+                ReplayedRanges[ranges[i]] = states[i];
+            }
+        }
+    }
+
+    /// <summary>
+    /// The ranges an object goes by, in an order both games find alike: those under it, then those its state machines
+    /// keep hold of elsewhere in the room. The big flower of a wish counts a hit only while the player stands in a
+    /// range beside it, under its parent rather than under the flower, and the partner's three hits all counted for
+    /// nothing in a game where that range went by its own player, who stood somewhere else.
+    /// </summary>
+    private static List<TrackTriggerObjects> GetRanges(GameObject target) {
+        var ranges = new List<TrackTriggerObjects>(target.GetComponentsInChildren<TrackTriggerObjects>(true));
+        foreach (var fsm in target.GetComponents<PlayMakerFSM>()) {
+            foreach (var variable in fsm.FsmVariables.GameObjectVariables) {
+                if (variable.Value != null && variable.Value.TryGetComponent<TrackTriggerObjects>(out var range) &&
+                    !ranges.Contains(range)) {
+                    ranges.Add(range);
+                }
+            }
+        }
+
+        return ranges;
+    }
+
+    /// <summary>
+    /// Whether a range belongs to a creature: whether something with health is above it.
+    /// </summary>
+    private static bool IsCreatureRange(TrackTriggerObjects range) {
+        return range.GetComponentInParent<HealthManager>(true) != null;
+    }
+
+    /// <summary>
+    /// Gets the body that the game takes the direction of a hit from when the hit goes the way its source moves: the
+    /// body of the source or else of its parent.
+    /// </summary>
+    private static Rigidbody2D? GetSourceBody(GameObject? source) {
+        if (source == null) {
+            return null;
+        }
+
+        var body = source.GetComponent<Rigidbody2D>();
+        if (body == null && source.transform.parent != null) {
+            body = source.transform.parent.GetComponent<Rigidbody2D>();
+        }
+
+        return body;
+    }
+
+    /// <summary>
+    /// Writes a hit to bytes, with the state of the object that it came from, with the ranges of the object of the room
+    /// that it struck, and, for a creature that every game runs by itself, where this game's player is from it. A hit
+    /// that spreads out from its source goes on such a creature as a hit the way that it goes here, which the game
+    /// works out from where the two are (HitInstance.GetActualDirection): a creature a little off from here, with the
+    /// source almost in it, was knocked the other way there, further off.
+    /// </summary>
+    /// <param name="hit">The hit.</param>
+    /// <param name="struck">What it struck.</param>
+    private static byte[] WriteHit(HitInstance hit, Component struck) {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+
+        var creature = OwnCreatures.Owning(struck.gameObject);
+        if (hit.CircleDirection && creature != null && struck is HealthManager) {
+            hit.Direction = hit.GetActualDirection(struck.transform, HitInstance.TargetType.Regular);
+            hit.CorpseDirection = hit.Direction;
+            hit.CircleDirection = false;
+            hit.MoveDirection = false;
+        }
+
+        var source = hit.Source;
+        var position = source != null ? source.transform.position : Vector3.zero;
+        writer.Write(position.x);
+        writer.Write(position.y);
+        writer.Write(position.z);
+        writer.Write(source != null ? source.tag : "Untagged");
+        writer.Write(source != null ? source.layer : (int) PhysLayers.HERO_ATTACK);
+
+        var body = hit.MoveDirection ? GetSourceBody(source) : null;
+        writer.Write(body != null);
+        writer.Write(body != null ? body.linearVelocity.x : 0f);
+        writer.Write(body != null ? body.linearVelocity.y : 0f);
+
+        writer.Write(hit.IsFirstHit);
+        writer.Write((int) hit.AttackType);
+        writer.Write((int) hit.NailElement);
+        writer.Write(hit.IsUsingNeedleDamageMult);
+        writer.Write(hit.RepresentingTool != null ? hit.RepresentingTool.name : "");
+        writer.Write(hit.PoisonDamageTicks);
+        writer.Write(hit.ZapDamageTicks);
+        writer.Write(hit.DamageScalingLevel);
+        writer.Write((int) hit.ToolDamageFlags);
+        writer.Write(hit.CircleDirection);
+        writer.Write(hit.DamageDealt);
+        writer.Write(hit.StunDamage);
+        writer.Write(hit.CanWeakHit);
+        writer.Write(hit.Direction);
+        writer.Write(hit.UseCorpseDirection);
+        writer.Write(hit.CorpseDirection);
+        writer.Write(hit.CanTriggerBouncePod);
+        writer.Write(hit.UseBouncePodDirection);
+        writer.Write(hit.BouncePodDirection);
+        writer.Write(hit.ExtraUpDirection.HasValue);
+        writer.Write(hit.ExtraUpDirection ?? 0f);
+        writer.Write(hit.IgnoreInvulnerable);
+        writer.Write(hit.MagnitudeMultiplier);
+        writer.Write(hit.UseCorpseMagnitudeMult);
+        writer.Write(hit.CorpseMagnitudeMultiplier);
+        writer.Write(hit.UseCurrencyMagnitudeMult);
+        writer.Write(hit.CurrencyMagnitudeMult);
+        writer.Write(hit.MoveAngle);
+        writer.Write(hit.MoveDirection);
+        writer.Write(hit.Multiplier);
+        writer.Write((int) hit.SpecialType);
+        writer.Write((int) hit.HitEffectsType);
+        writer.Write(hit.NonLethal);
+        writer.Write(hit.RageHit);
+        writer.Write(hit.CriticalHit);
+        writer.Write(hit.HunterCombo);
+        writer.Write(hit.IsManualTrigger);
+        writer.Write(hit.ForceNotWeakHit);
+        writer.Write(hit.IsHeroDamage);
+        writer.Write(hit.IsNailTag);
+        writer.Write(hit.IgnoreNailPosition);
+        writer.Write(hit.IsHarpoon);
+        writer.Write(hit.IgnoreBlock);
+
+        var hero = creature != null ? HeroController.SilentInstance : null;
+        writer.Write(hero != null);
+        if (hero != null) {
+            var beside = hero.transform.position - creature!.transform.position;
+            writer.Write(beside.x);
+            writer.Write(beside.y);
+        }
+
+        WriteRanges(writer, struck.gameObject);
+
+        writer.Flush();
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// Reads a hit that <see cref="WriteHit"/> wrote. The hit has no source object yet and generates no silk.
+    /// </summary>
+    /// <returns>Whether the hit could be read.</returns>
+    private static bool TryReadHit(byte[] data, out HitInstance hit, out HitSourceState source) {
+        hit = default;
+        source = default;
+
+        try {
+            using var reader = new BinaryReader(new MemoryStream(data));
+
+            source.Position = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            source.Tag = reader.ReadString();
+            source.Layer = reader.ReadInt32();
+            source.HasBody = reader.ReadBoolean();
+            source.Velocity = new Vector2(reader.ReadSingle(), reader.ReadSingle());
+
+            hit.IsFirstHit = reader.ReadBoolean();
+            hit.AttackType = (AttackTypes) reader.ReadInt32();
+            hit.NailElement = (NailElements) reader.ReadInt32();
+            hit.IsUsingNeedleDamageMult = reader.ReadBoolean();
+            var toolName = reader.ReadString();
+            hit.RepresentingTool = toolName.Length > 0 ? ToolItemManager.GetToolByName(toolName) : null;
+            hit.PoisonDamageTicks = reader.ReadInt32();
+            hit.ZapDamageTicks = reader.ReadInt32();
+            hit.DamageScalingLevel = reader.ReadInt32();
+            hit.ToolDamageFlags = (ToolDamageFlags) reader.ReadInt32();
+            hit.CircleDirection = reader.ReadBoolean();
+            hit.DamageDealt = reader.ReadInt32();
+            hit.StunDamage = reader.ReadSingle();
+            hit.CanWeakHit = reader.ReadBoolean();
+            hit.Direction = reader.ReadSingle();
+            hit.UseCorpseDirection = reader.ReadBoolean();
+            hit.CorpseDirection = reader.ReadSingle();
+            hit.CanTriggerBouncePod = reader.ReadBoolean();
+            hit.UseBouncePodDirection = reader.ReadBoolean();
+            hit.BouncePodDirection = reader.ReadSingle();
+            var hasExtraUpDirection = reader.ReadBoolean();
+            var extraUpDirection = reader.ReadSingle();
+            hit.ExtraUpDirection = hasExtraUpDirection ? extraUpDirection : null;
+            hit.IgnoreInvulnerable = reader.ReadBoolean();
+            hit.MagnitudeMultiplier = reader.ReadSingle();
+            hit.UseCorpseMagnitudeMult = reader.ReadBoolean();
+            hit.CorpseMagnitudeMultiplier = reader.ReadSingle();
+            hit.UseCurrencyMagnitudeMult = reader.ReadBoolean();
+            hit.CurrencyMagnitudeMult = reader.ReadSingle();
+            hit.MoveAngle = reader.ReadSingle();
+            // Without a body, the game would look for one on the parent of the source, which has no parent
+            hit.MoveDirection = reader.ReadBoolean() && source.HasBody;
+            hit.Multiplier = reader.ReadSingle();
+            hit.SpecialType = (SpecialTypes) reader.ReadInt32();
+            hit.HitEffectsType = (EnemyHitEffectsProfile.EffectsTypes) reader.ReadInt32();
+            hit.NonLethal = reader.ReadBoolean();
+            hit.RageHit = reader.ReadBoolean();
+            hit.CriticalHit = reader.ReadBoolean();
+            hit.HunterCombo = reader.ReadBoolean();
+            hit.IsManualTrigger = reader.ReadBoolean();
+            hit.ForceNotWeakHit = reader.ReadBoolean();
+            hit.IsHeroDamage = reader.ReadBoolean();
+            hit.IsNailTag = reader.ReadBoolean();
+            hit.IgnoreNailPosition = reader.ReadBoolean();
+            hit.IsHarpoon = reader.ReadBoolean();
+            hit.IgnoreBlock = reader.ReadBoolean();
+            source.Beside = reader.ReadBoolean() ? new Vector2(reader.ReadSingle(), reader.ReadSingle()) : null;
+            source.Ranges = ReadRanges(reader);
+
+            // What a hit on an object of the room rolled in the game of the player who struck, after the hit, and the
+            // name that what it set going rolls under from then on
+            source.Dice = SharedDice.Read(reader);
+            source.HitName = ReadHitName(reader);
+
+            hit.SilkGeneration = HitSilkGeneration.None;
+            return true;
+        } catch (IOException) {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The state of the object that a hit came from, which the object that replayed hits come from takes on.
+    /// </summary>
+    private struct HitSourceState {
+        /// <summary>
+        /// The position of the object.
+        /// </summary>
+        public Vector3 Position;
+
+        /// <summary>
+        /// The tag of the object.
+        /// </summary>
+        public string Tag;
+
+        /// <summary>
+        /// The layer of the object.
+        /// </summary>
+        public int Layer;
+
+        /// <summary>
+        /// Whether the direction of the hit came from a moving body.
+        /// </summary>
+        public bool HasBody;
+
+        /// <summary>
+        /// The velocity of that body.
+        /// </summary>
+        public Vector2 Velocity;
+
+        /// <summary>
+        /// For a hit on a creature that every game runs by itself, where the player who struck was from it in their
+        /// game, else null.
+        /// </summary>
+        public Vector2? Beside;
+
+        /// <summary>
+        /// For a hit on an object of the room, what its ranges had inside them in the game of the player who struck.
+        /// </summary>
+        public RangeState[] Ranges;
+
+        /// <summary>
+        /// For a hit on an object of the room, the dice that the hit rolled in the game of the player who struck, or
+        /// null.
+        /// </summary>
+        public int[]? Dice;
+
+        /// <summary>
+        /// For a hit on an object of the room, the name that what it set going rolls under from then on, or null.
+        /// </summary>
+        public string? HitName;
+    }
+
+    /// <summary>
+    /// What a range of an object had inside it in the game of the player who struck.
+    /// </summary>
+    private struct RangeState {
+        /// <summary>
+        /// How many of what it counts were inside it.
+        /// </summary>
+        public byte Inside;
+
+        /// <summary>
+        /// For an alert range, whether it said that a player was near.
+        /// </summary>
+        public bool InRange;
+    }
+
+    /// <summary>
+    /// The state of the attack that a touch came from, which the object that replayed touches come from takes on.
+    /// </summary>
+    private struct TouchSourceState {
+        /// <summary>
+        /// The position of the attack.
+        /// </summary>
+        public Vector3 Position;
+
+        /// <summary>
+        /// The name of the attack, which some actions look at.
+        /// </summary>
+        public string Name;
+
+        /// <summary>
+        /// The tag of the attack.
+        /// </summary>
+        public string Tag;
+
+        /// <summary>
+        /// The layer of the attack.
+        /// </summary>
+        public int Layer;
+
+        /// <summary>
+        /// What the ranges of the object that was touched had inside them in the game of the player who struck.
+        /// </summary>
+        public RangeState[] Ranges;
+
+        /// <summary>
+        /// The dice that the touch rolled in the game of the player who struck, or null.
+        /// </summary>
+        public int[]? Dice;
+
+        /// <summary>
+        /// The name that what the touch set going rolls under from then on, or null.
+        /// </summary>
+        public string? HitName;
+    }
+}

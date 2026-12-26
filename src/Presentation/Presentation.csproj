@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework><LangVersion>latest</LangVersion><Nullable>enable</Nullable><Version>3.4.0</Version><AssemblyName>SilksongCoop.Presentation</AssemblyName><GameRoot Condition="'$(GameRoot)' == ''">$(SILKSONG_GAME_ROOT)</GameRoot><BepInExRoot Condition="'$(BepInExRoot)' == ''">$(GameRoot)\BepInEx</BepInExRoot><SsmpAssembly Condition="'$(SsmpAssembly)' == ''">$(GameRoot)\BepInEx\plugins\SSMP\SSMP.dll</SsmpAssembly><EnableDefaultCompileItems>true</EnableDefaultCompileItems></PropertyGroup>
+ <ItemGroup>
+  <Compile Remove="tests\**\*.cs"/>
+  <Reference Include="0Harmony"><HintPath>$(BepInExRoot)\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
+  <Reference Include="SSMP"><HintPath>$(SsmpAssembly)</HintPath><Private>false</Private></Reference>
+  <Reference Include="BepInEx"><HintPath>$(BepInExRoot)\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
+  <Reference Include="GameLibraries"><HintPath>$(GameRoot)\Hollow Knight Silksong_Data\Managed\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+  <Reference Include="GameDependencies" Exclude=""><HintPath>$(GameRoot)\Hollow Knight Silksong_Data\Managed\Assembly-CSharp-firstpass.dll</HintPath><Private>false</Private></Reference>
+  <Reference Include="$(GameRoot)\Hollow Knight Silksong_Data\Managed\UnityEngine*.dll"><Private>false</Private></Reference>
+  <Reference Include="$(GameRoot)\Hollow Knight Silksong_Data\Managed\TeamCherry*.dll"><Private>false</Private></Reference>
+  <Reference Include="$(GameRoot)\Hollow Knight Silksong_Data\Managed\Unity.TextMeshPro.dll"><Private>false</Private></Reference>
+  <Reference Include="$(GameRoot)\Hollow Knight Silksong_Data\Managed\PlayMaker.dll"><Private>false</Private></Reference>
+ </ItemGroup>
+</Project>

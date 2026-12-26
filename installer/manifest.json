@@ -1,0 +1,137 @@
+{
+  "gameVersion": "1.1.33339",
+  "ssmpVersion": "0.5.36-HC1",
+  "ssmpSource": "fbad5f20d3c19678e2b98a69a46fabfa28916c52",
+  "addonNetworkVersion": "3.4.0",
+  "inputs": [
+    {
+      "path": "Hollow Knight Silksong_Data\\Managed\\Assembly-CSharp.dll",
+      "sha256": "A6C208D7ED092493D569D13FAA772E68FB2D7BAE11E5723E8A354F9AC5DEF937"
+    },
+    {
+      "path": "Hollow Knight Silksong_Data\\Managed\\Assembly-CSharp-firstpass.dll",
+      "sha256": "48B43AE20D833D2149C4CEC058F30C1788785ED269303C27FCFD7CEC83CC0760"
+    },
+    {
+      "path": "Hollow Knight Silksong_Data\\Managed\\PlayMaker.dll",
+      "sha256": "45160E81D20C2E603E88EB783EED1949722F9B28EB390810EE13078D3ED99BC5"
+    },
+    {
+      "path": "Hollow Knight Silksong_Data\\Managed\\TeamCherry.TK2D.dll",
+      "sha256": "0DC870BFB70EB4409311E495EB1549C4306E58BF2F0D0B47535DD447FA6FDC76"
+    },
+    {
+      "path": "Hollow Knight Silksong_Data\\Managed\\UnityEngine.CoreModule.dll",
+      "sha256": "E181CA7CBA6D6AB3EBD32DF532C10CE77E5E9216D36A7BB167CE791AF9AF0BB8"
+    }
+  ],
+  "presentationSource": "c747056f6cd88dedba11ac4e286f2b66a27eaf02",
+  "version": "3.4.1",
+  "presentationVersion": "3.4.0",
+  "payload": [
+    {
+      "sha256": "C4650C1208019130CF87A65C435054F668AB023CB208FAA439DB2E1ABD864071",
+      "path": ".doorstop_version",
+      "kind": "loader"
+    },
+    {
+      "sha256": "1A21CC03424FC82C3DD1346905D16494536B9595AE4162228D99FB7C285C1031",
+      "path": "BepInEx\\core\\0Harmony.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "BBF97A2DCA0298D9E27C1F0E2D5C2F96ECC1AE30AAA821DDEC7B948A9F878AE3",
+      "path": "BepInEx\\core\\0Harmony20.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "A64AC503266928D4A939821FBA912B0510BA4AF50A9649072F0C408146ABAD63",
+      "path": "BepInEx\\core\\BepInEx.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "76DFE3BD2959AD12E5EF68BBB95B408F14EB5C54BDBBD56802DC681DEDFC7BD7",
+      "path": "BepInEx\\core\\BepInEx.Harmony.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "24EA4F141EB34631FD3A978ABBA1C6B4519A4C257B5F0716E09241DDF48A8628",
+      "path": "BepInEx\\core\\BepInEx.Preloader.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "48718FCB19F31F8A4549CB699BA890BF228B690983BA0C61FEE81A1C76E4F851",
+      "path": "BepInEx\\core\\HarmonyXInterop.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "7AE470288FFF4A402899C254D0A76CEFEF55877F5C54F96E83C797CC5BB6E2F6",
+      "path": "BepInEx\\core\\Mono.Cecil.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "5896D1898F616701FFF18F3B2C71E6B844D2390EF9F41E1C5FCCCE8CB27C698E",
+      "path": "BepInEx\\core\\Mono.Cecil.Mdb.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "174DB44A067F58561510AF746F3CAEB032037762C57A31C8D9EE32DB25174984",
+      "path": "BepInEx\\core\\Mono.Cecil.Pdb.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "54AC539FB5DDC8B44C0E9ACD0FCB7324F89D1A072EDF8EBC1B06DD691E3D3927",
+      "path": "BepInEx\\core\\Mono.Cecil.Rocks.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "40E49BB314391CD7BDDC2644F8553EEBA92C194B940836B103DF16955C464E0C",
+      "path": "BepInEx\\core\\MonoMod.RuntimeDetour.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "9D1495F147AC93C4F81F84538C1A326E8F8A6AEFC78D6289D798F3CE1162C5E9",
+      "path": "BepInEx\\core\\MonoMod.Utils.dll",
+      "kind": "loader"
+    },
+    {
+      "sha256": "D61C1F2BA929A230A58E101CCD850E21F2675FA6B9814EC279633E8A089C3495",
+      "path": "BepInEx\\plugins\\SSMP\\BouncyCastle.Cryptography.dll",
+      "kind": "mod"
+    },
+    {
+      "sha256": "96CB5B17B297FF0D08C0F61B5CA3BF86AD545D607A61E4EA5D7A76FCD48E87B3",
+      "path": "BepInEx\\plugins\\SSMP\\SilksongCoop.Presentation.dll",
+      "kind": "mod"
+    },
+    {
+      "sha256": "9CA34F0DAAE8465FDE1393CABE4FE6B006AAD344A97872F39B49FF93DAE6ED7B",
+      "path": "BepInEx\\plugins\\SSMP\\SilksongCoop.Presentation.pdb",
+      "kind": "mod"
+    },
+    {
+      "sha256": "5140FC947A7E3A1E0C7A388DA071AF68AF1D843580FBA112BCE629EEEECF5DF0",
+      "path": "BepInEx\\plugins\\SSMP\\SSMP.dll",
+      "kind": "mod"
+    },
+    {
+      "sha256": "7F9871A4A286AF58E103FB2AC102AF2D78EAF9CAA580DF7ECF83D68D861A61DE",
+      "path": "BepInEx\\plugins\\SSMP\\SSMP.pdb",
+      "kind": "mod"
+    },
+    {
+      "sha256": "4D5C6DFA0F771C6A5B1B0C559ACA0BD0ECE7D08B08FFF894708DC3B73CE73CFC",
+      "path": "doorstop_config.ini",
+      "kind": "loader"
+    },
+    {
+      "sha256": "C8D4F45CA81979ACDA889AAA1B4334E010B70E4C3960B15D323D2829AB424257",
+      "path": "winhttp.dll",
+      "kind": "loader"
+    }
+  ],
+  "supportedGameVersions": [
+    "1.1.33339",
+    "1.1.33502"
+  ]
+}
